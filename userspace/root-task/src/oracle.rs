@@ -410,6 +410,7 @@ pub fn test_oracle(b: &Boot, info: u64) {
         }
         check("violator stayed silent", recv(report, ipc::NONBLOCK).status == err::WOULD_BLOCK);
         check("violator is dead", tcb_resume(tcb) == err::BAD_STATE);
+        check("violator ended", super::tcb_state(tcb) == super::tcb_status::ENDED);
         check("oracle client delete", cap_delete(tcb) == 0);
     };
     reports(MODE_SIGNER, proto::signer_badge(1));

@@ -102,6 +102,7 @@ extern "C" fn k0_syscall(ctx: &mut Context) {
         nr::PART_SET_TABLE => Some(sys_part_set_table(a[0], a[1], [a[2], a[3], a[4], a[5]])),
         nr::PART_SET_DOMAIN => Some(sys_part_set_domain(a[0], a[1], a[2])),
         nr::UNTYPED_SPLIT => Some(sys_untyped_split(a[0], a[1], a[2])),
+        nr::TCB_STATUS => Some(sys_tcb_status(a[0])),
         // IPC는 블록 경로에서 반환 레지스터를 미래의 상대가 기록하므로
         // 핸들러가 ctx 기록까지 직접 책임짐. false는 호출한 태스크가
         // 블록됐는데 준비된 태스크가 없다는 뜻이고, 그때는 커널이 기다림
@@ -988,4 +989,52 @@ fn sys_tcb_resume(slot: u64) -> i64 {
         }
         Ok(())
     })())
+}
+
+/// TCB_STATUS 시스템 콜 처리 함수입니다.
+///
+/// TCB 케이퍼빌리티가 가리키는 태스크가 시작 전인지, 살아 있는지, 끝났는지를
+/// 돌려줍니다. 아무것도 쓰지 않으므로 실패한 호출도 성공한 호출도 슬롯, TCB,
+/// 큐, 스케줄러를 그대로 둡니다. 끝난 까닭은 돌려주지 않습니다. 종료 코드와
+/// 끝나는 방식은 끝나는 태스크가 고르는 값이라 그것으로 판단하게 두지
+/// 않습니다. 대기 상태들도 구별해 주지 않습니다.
+///
+/// Dead는 최종 상태입니다(teardown은 Dead에서 바로 돌아오고, 구성은
+/// Inactive, 재개는 Stopped만 받음). 그래서 주기적으로 묻는 쪽이 끝난 것을
+/// 놓치는 일이 없습니다.
+///
+/// # Arguments
+/// `slot` - TCB 슬롯(x0)
+fn sys_tcb_status(slot: u64) -> i64 {
+    use k0_abi::tcb_status as st;
+
+    let state = (|| {
+        let cn = cspace()?;
+        let (_, e) = lookup(&cn, slot)?;
+        let Cap::Tcb { base } = e.cap else {
+            return Err(err::BAD_CAP);
+        };
+        let t = kva(base) as *const Tcb;
+        // SAFETY: t는 살아 있는 TCB 케이퍼빌리티가 가리키는 전용 프레임의
+        //         별칭이고 그 프레임은 케이퍼빌리티가 있는 동안 다른 것으로
+        //         쓰이지 않음. 상태 필드 하나만 읽고 참조를 만들지 않으므로,
+        //         호출한 태스크가 자기 자신을 물어도 저장된 컨텍스트와 겹치는
+        //         참조가 생기지 않음
+        Ok(unsafe { (*t).state })
+    })();
+    // 상태를 하나씩 적음. 상태가 늘면 여기서 컴파일이 멈추므로 어느 값으로
+    // 보일지 정하지 않은 채 넘어가는 일이 없음
+    match state {
+        Err(e) => e,
+        Ok(TaskState::Inactive | TaskState::Stopped) => st::NOT_STARTED,
+        Ok(TaskState::Ready
+        | TaskState::Running
+        | TaskState::BlockedSend
+        | TaskState::BlockedRecv
+        | TaskState::BlockedReply
+        | TaskState::BlockedCall) => st::ALIVE,
+        #[cfg(feature = "console-input")]
+        Ok(TaskState::BlockedConsole) => st::ALIVE,
+        Ok(TaskState::Dead) => st::ENDED,
+    }
 }

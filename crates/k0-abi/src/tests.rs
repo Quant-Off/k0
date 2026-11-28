@@ -33,6 +33,7 @@ fn syscall_numbers_are_unique_and_dense() {
         syscall::PART_SET_TABLE,
         syscall::PART_SET_DOMAIN,
         syscall::UNTYPED_SPLIT,
+        syscall::TCB_STATUS,
     ];
     assert_unique(&nrs.map(i128::from));
     for (i, nr) in nrs.iter().enumerate() {
@@ -76,6 +77,17 @@ fn error_codes_are_unique_and_negative() {
         assert!(e < 0, "error code {e} must be negative");
         assert!((e as u64) > (i64::MAX as u64), "error code {e} must not look like a slot");
     }
+}
+
+#[test]
+fn task_status_values_are_distinct_and_never_look_like_an_error() {
+    let values = [tcb_status::NOT_STARTED, tcb_status::ALIVE, tcb_status::ENDED];
+    assert_unique(&values.map(i128::from));
+    // 성공값은 0 이상이고 에러는 음수라 한 레지스터로 구별됨
+    for v in values {
+        assert!(v >= 0, "status {v} would read as an error");
+    }
+    assert_eq!(values, [0, 1, 2]);
 }
 
 #[test]

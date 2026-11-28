@@ -11,7 +11,7 @@
 //! - untyped 분할(UNTYPED_SPLIT): 잘라 받은 만큼만 쓸 수 있는 태스크, 슬랩을
 //!   회수해 같은 자리에 태스크를 다시 만드는 순서
 //! - 태스크 생성(TCB_CONFIGURE / TCB_RESUME)과 스케줄러(양보, 종료, 타이머
-//!   선점)
+//!   선점), 태스크가 끝났는지 묻기(TCB_STATUS)
 //! - 동기 랑데부 IPC(SEND / RECV / CALL / REPLY_RECV)
 //! - 폴트 격리(자식의 폴트와 FP/SIMD 트랩은 그 태스크만 종료, 스레드
 //!   포인터는 태스크별 격리)
@@ -46,7 +46,7 @@ mod service;
 mod timeslice;
 
 use k0_abi::bootinfo::slot;
-use k0_abi::{bootinfo, err, ipc, obj, perm, rights, syscall};
+use k0_abi::{bootinfo, err, ipc, obj, perm, rights, syscall, tcb_status};
 
 /// 재분류 검증에 쓰는 테스트 VA (이미지/스택/bootinfo와 겹치지 않는 구간)
 const TEST_VA: u64 = 0x2000_0000;
@@ -329,6 +329,26 @@ fn thread_configure(tcb: i64, entry: u64, stack: u64) -> i64 {
 
 fn tcb_resume(tcb: i64) -> i64 {
     sys1(syscall::TCB_RESUME, tcb as u64) as i64
+}
+
+/// 태스크의 상태([tcb_status])를 묻는 함수입니다. 실패하면 음수 에러
+fn tcb_state(tcb: i64) -> i64 {
+    sys1(syscall::TCB_STATUS, tcb as u64) as i64
+}
+
+/// 태스크가 끝난 것으로 보일 때까지 양보하며 기다리는 함수입니다.
+///
+/// 끝나기 전에는 살아 있다는 답만 나와야 합니다. 정해진 횟수 안에 끝나지
+/// 않거나 다른 답이 나오면 `false`
+fn ends_soon(tcb: i64) -> bool {
+    for _ in 0..64 {
+        match tcb_state(tcb) {
+            tcb_status::ENDED => return true,
+            tcb_status::ALIVE => yield_now(),
+            _ => return false,
+        }
+    }
+    false
 }
 
 /// 시간 분할 표의 항목들을 PART_SET_TABLE의 레지스터 넷으로 싸는 함수입니다.
@@ -1439,6 +1459,18 @@ fn test_sched_ipc_fault(b: &Boot) {
     let entry_exit = child_exit_entry as usize as u64;
     let (aspace, cnode) = (slot::ADDR_SPACE as i64, slot::CNODE as i64);
 
+    // 상태 묻기의 거부 경로, 그리고 자기 자신과 구성 전인 TCB의 상태
+    let no_cap = alloc_slot() as i64;
+    check("status null slot", tcb_state(0) == err::BAD_SLOT);
+    check("status far slot", tcb_state(9999) == err::BAD_SLOT);
+    check("status empty slot", tcb_state(no_cap) == err::BAD_SLOT);
+    check(
+        "status wrong kind",
+        tcb_state(slot::CONSOLE as i64) == err::BAD_CAP && tcb_state(f) == err::BAD_CAP,
+    );
+    check("status self", tcb_state(slot::TCB as i64) == tcb_status::ALIVE);
+    check("status unconfigured", tcb_state(tcb_spare) == tcb_status::NOT_STARTED);
+
     // 거부 경로: 구성 전 재개, 잘못된 케이퍼빌리티, 스택 정렬 위반
     check("resume unconfigured", tcb_resume(tcb_spare) == err::BAD_STATE);
     check(
@@ -1463,6 +1495,7 @@ fn test_sched_ipc_fault(b: &Boot) {
     );
     // 거부된 구성은 TCB를 건드리지 않았어야 함
     check("still unconfigured", tcb_resume(tcb_spare) == err::BAD_STATE);
+    check("status still unconfigured", tcb_state(tcb_spare) == tcb_status::NOT_STARTED);
     // 실행 중인 자신의 TCB는 재구성할 수 없음
     check(
         "configure self",
@@ -1470,6 +1503,7 @@ fn test_sched_ipc_fault(b: &Boot) {
     );
     // 구성된 적 없는 TCB도 삭제할 수 있음
     check("delete unconfigured tcb", cap_delete(tcb_spare) == 0);
+    check("status deleted spare", tcb_state(tcb_spare) == err::BAD_SLOT);
 
     // 유한 태스크: 실행 -> 목표 도달 -> EXIT -> 루트로 복귀
     check(
@@ -1480,11 +1514,16 @@ fn test_sched_ipc_fault(b: &Boot) {
         "configure twice",
         thread_configure(tcb_exit, entry_exit, sp_exit) == err::BAD_STATE,
     );
+    // 구성만 된 태스크는 아직 시작 전이고, 재개하면 살아 있음
+    check("status configured", tcb_state(tcb_exit) == tcb_status::NOT_STARTED);
     check("resume tcb exit", tcb_resume(tcb_exit) == 0);
+    check("status resumed", tcb_state(tcb_exit) == tcb_status::ALIVE);
     check("resume twice", tcb_resume(tcb_exit) == err::BAD_STATE);
     while EXIT_COUNTER.load(Ordering::Relaxed) != CHILD_EXIT_TARGET {
         yield_now();
     }
+    // EXIT로 끝난 태스크는 끝난 것으로 보이고, 거듭 물어도 같음
+    check("status exited", ends_soon(tcb_exit) && tcb_state(tcb_exit) == tcb_status::ENDED);
     put_str("root: child exit test pass\n");
 
     // 엔드포인트: 재분류, 커널 오브젝트라 매핑 불가, 빈 큐 비대기 즉시 복귀
@@ -1536,6 +1575,8 @@ fn test_sched_ipc_fault(b: &Boot) {
     // 수신자 선행 랑데부: 서버가 RECV에서 대기 중일 때 즉시 전달.
     // NONBLOCK은 상대가 준비돼 있으면 즉시 성공해야 함
     let m2 = [0x5555, 0x6666, 0x7777, 0x8888];
+    // 수신을 기다리는 태스크도 살아 있다고만 보임
+    check("status blocked recv", tcb_state(tcb_srv) == tcb_status::ALIVE);
     check("send to waiting nb", send(ep, nb, m2).status == 0);
     while SRV_COUNT.load(Ordering::Relaxed) < 2 {
         yield_now();
@@ -1618,6 +1659,8 @@ fn test_sched_ipc_fault(b: &Boot) {
         check("held call data", slot.load(Ordering::Relaxed) == v);
     }
     check("client still held", CLIENT_STATUS.load(Ordering::Relaxed) == 1);
+    // 응답을 기다리는 태스크도 마찬가지
+    check("status blocked reply", tcb_state(tcb_cl) == tcb_status::ALIVE);
 
     // 자격 덮어쓰기: 루트의 CALL이 자격을 덮으면 이전 호출자(클라이언트)는
     // NO_REPLY로 깨어나고 루트는 정상 응답을 받아야 함
@@ -1635,6 +1678,7 @@ fn test_sched_ipc_fault(b: &Boot) {
     let r = call(ep, 0, [0xE0E0, 0, 0, 0]);
     check("call no reply", r.status == err::NO_REPLY);
     check("no reply count", SRV_COUNT.load(Ordering::Relaxed) == 8);
+    check("status server exited", tcb_state(tcb_srv) == tcb_status::ENDED);
 
     put_str("root: ipc tests pass\n");
 
@@ -1677,6 +1721,9 @@ fn test_sched_ipc_fault(b: &Boot) {
     check("fault child killed", FAULT_SURVIVED.load(Ordering::Relaxed) == 0);
     check("root tpidr after kill", get_tpidr() == ROOT_TPIDR);
     check("dead tcb resume", tcb_resume(tcb_fault) == err::BAD_STATE);
+    // 재개가 거부되는 것만으로는 죽은 태스크와 도는 태스크가 구별되지 않음.
+    // 폴트로 끝난 태스크는 끝난 것으로 보여야 함
+    check("status after fault", tcb_state(tcb_fault) == tcb_status::ENDED);
 
     // FP/SIMD 명령은 CPACR_EL1 트랩으로 그 태스크만 종료돼야 함
     check(
@@ -1691,13 +1738,19 @@ fn test_sched_ipc_fault(b: &Boot) {
         yield_now();
     }
     check("fp child killed", FAULT_SURVIVED.load(Ordering::Relaxed) == 0);
+    check("status after fp trap", tcb_state(tcb_fp) == tcb_status::ENDED);
     set_tpidr(0);
 
     // 종료된 태스크의 TCB를 삭제해도 시스템은 그대로여야 하고, 삭제된
     // 케이퍼빌리티는 더 쓸 수 없음
     check("delete dead tcb", cap_delete(tcb_fault) == 0);
     check("deleted tcb gone", tcb_resume(tcb_fault) == err::BAD_SLOT);
+    check("status deleted tcb", tcb_state(tcb_fault) == err::BAD_SLOT);
     put_str("root: fault isolation tests pass\n");
+    // 상태 묻기의 검사는 위의 태스크들이 그 상태에 있던 자리마다 들어 있음.
+    // 이 호출은 아무것도 바꾸지 않으므로 루트는 여전히 살아 있다고 보임
+    check("status self again", tcb_state(slot::TCB as i64) == tcb_status::ALIVE);
+    put_str("root: tcb status tests pass\n");
 
     // 양보 없이 도는 태스크가 타이머에 끊기는지, 그리고 틱 사이에 CPU를 받은
     // 태스크가 처음 맞는 틱을 넘기는지. 앞선 검증의 태스크는 모두 종료됐으므로
@@ -1945,6 +1998,8 @@ fn test_isolation(b: &Boot) {
         check("violator arrived", iso.wait_pulse(PULSE_VIOLATOR + kind));
         check("violator stopped", stays_silent(q));
         check("violator did not continue", iso.pulse() == PULSE_VIOLATOR + kind);
+        // 폴트로 끝났든 모르는 시스템 콜로 끝났든 끝난 것으로 보임
+        check("violator ended", tcb_state(v.tcb) == tcb_status::ENDED);
         check("violator cleanup", cap_delete(v.tcb) == 0);
     }
     // 읽기 전용 공유 페이지는 쓰이지 않았어야 함
@@ -1976,6 +2031,7 @@ fn test_isolation(b: &Boot) {
     check("beat silent after cnode revoke", stays_silent(q));
     check("beat stopped by cnode revoke", iso.pulse() == frozen);
     check("beat tcb is dead", tcb_resume(t.tcb) == err::BAD_STATE);
+    check("beat tcb ended", tcb_state(t.tcb) == tcb_status::ENDED);
 
     // 자기 TCB의 원본을 스스로 삭제: 시스템 콜 도중에 호출자가 종료되는 경로
     let destruct = self_destruct_entry as usize as u64;
@@ -2003,6 +2059,7 @@ fn test_isolation(b: &Boot) {
     check("beat silent after aspace delete", stays_silent(q));
     check("beat stopped by aspace delete", iso.pulse() == frozen);
     check("beat 2 tcb is dead", tcb_resume(t.tcb) == err::BAD_STATE);
+    check("beat 2 tcb ended", tcb_state(t.tcb) == tcb_status::ENDED);
     check(
         "aspace cap gone",
         map_into(shared_ro, ISO_SHARED_VA + fs, perm::RO, aspace) == err::BAD_SLOT,
@@ -2319,6 +2376,8 @@ fn test_teardown(iso: &Iso, q: i64) {
     );
     check("revoke stopped cnode", cap_revoke(cn) == 0);
     check("stopped tcb torn down", tcb_resume(stopped) == err::BAD_STATE);
+    // 한 번도 실행되지 않은 채 종료된 태스크도 끝난 것으로 보임
+    check("stopped tcb ended", tcb_state(stopped) == tcb_status::ENDED);
     check("delete stopped tcb", cap_delete(stopped) == 0);
     check("stopped tcb gone", tcb_resume(stopped) == err::BAD_SLOT);
     check("delete its cnode", cap_delete(cn) == 0);
