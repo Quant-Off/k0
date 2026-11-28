@@ -257,6 +257,8 @@ fn main() {
         "userspace/k0-vault/Cargo.toml",
         "userspace/k0-term/src",
         "userspace/k0-term/Cargo.toml",
+        "userspace/k0-sup/src",
+        "userspace/k0-sup/Cargo.toml",
         "Cargo.lock",
         "userspace/root-task/Cargo.toml",
         "userspace/root-task/build.rs",

@@ -198,11 +198,12 @@ off)
     exit 2
     ;;
 esac
-# 터미널이 든 이미지: 자가 검증 뒤에 서비스가 시작되는 줄들. 터미널과 똑같이
-# 배선한 적대적 태스크 둘이 폴트로 끝나야 함
+# 터미널이 든 이미지: 자가 검증 뒤에 서비스가 시작되는 줄들. 볼트를 다시 띄우는
+# 경로의 검증이 먼저이고, 터미널과 똑같이 배선한 적대적 태스크 둘이 터미널의
+# 자리에서 차례로 폴트로 끝나야 함(그때마다 자리를 회수하고 다시 만듦)
 case "$service_rule" in
-vault) markers="$markers|root: vault |root: terminal console filter [?|root: terminal wiring holds|k0: task fault dabort-lower|k0: task fault dabort-lower|root: service started" ;;
-plain) markers="$markers|root: terminal console filter [?|root: terminal wiring holds|k0: task fault dabort-lower|k0: task fault dabort-lower|root: service started" ;;
+vault) markers="$markers|root: vault restart test pass|root: vault |root: terminal console filter [?|root: terminal wiring holds|k0: task fault dabort-lower|k0: task fault dabort-lower|root: terminal restart test pass|root: service started" ;;
+plain) markers="$markers|root: terminal console filter [?|root: terminal wiring holds|k0: task fault dabort-lower|k0: task fault dabort-lower|root: terminal restart test pass|root: service started" ;;
 none) markers="$markers|root: no console input, terminal not started" ;;
 "") ;;
 *)

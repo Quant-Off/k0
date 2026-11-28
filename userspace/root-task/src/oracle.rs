@@ -79,8 +79,13 @@ const MODE_AFTER_ZEROIZE: u64 = 4;
 /// 어느 프레임을 읽고 쓸지는 프로토콜의 계획 함수가 배지와 연산만 보고
 /// 정합니다. 본문이 없는 연산이나 요청 프레임이 없는 호출자(운영자)의 요청은
 /// 길이를 무엇이라 말하든 어떤 프레임도 읽지 않습니다.
-pub(super) extern "C" fn vault_entry(_arg: u64) -> ! {
-    let mut vault = Vault::new();
+///
+/// # Arguments
+/// `again` - 0이면 처음 상태의 볼트로 시작함. 그 밖의 값이면 감독자가 끝난
+///           볼트의 자리에 다시 띄운 볼트이고, 시드도 키도 받지 않는 지워진
+///           상태로 시작함(값이 어긋나도 안전한 쪽으로 감)
+pub(super) extern "C" fn vault_entry(again: u64) -> ! {
+    let mut vault = if again == 0 { Vault::new() } else { Vault::retired() };
     let mut body = [0u8; MAX_MESSAGE];
     let mut out = [0u8; MAX_RESPONSE];
     let mut r = recv(1, 0);

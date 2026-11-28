@@ -502,6 +502,55 @@ mod ed25519 {
     }
 }
 
+#[test]
+fn a_vault_started_again_takes_no_seed_and_makes_no_key() {
+    let mut v = Vault::retired();
+    assert!(!v.holds_a_secret());
+    // 운영자가 지운 볼트와 같은 상태로 보이고 자가 시험은 통과한 것으로 알림
+    for badge in [ADMIN_BADGE, OPERATOR, SIGNER, READER] {
+        let (r, _) = call(&mut v, badge, request::STATUS, alg::NONE, &[]);
+        assert_eq!((r[0], status_word::state(r[1]), status_word::key_alg(r[1])), (status::OK, state::ZEROIZED, alg::NONE));
+        assert_eq!(r[2], indicator::SELF_TEST_PASSED);
+    }
+    // 시드는 관리자가 넘겨도 받지 않음. 재료가 충분하다는 정보가 붙어 있어도 같음
+    for info in [GOOD_INFO, 0, u64::MAX] {
+        let (r, _) = call(&mut v, ADMIN_BADGE, request::INIT, alg::NONE, &init_body([7; 32], info));
+        assert_eq!(r[0], status::DENIED);
+        assert!(!v.holds_a_secret());
+    }
+    // 키를 쓰는 연산은 역할마다 지워진 볼트의 답을 받음. 알고리즘이 없는
+    // 이미지에서는 알고리즘 검사가 먼저라 지원하지 않는다는 답이 나옴
+    let gone = if cfg!(feature = "ed25519") { status::ZEROIZED } else { status::UNSUPPORTED };
+    for badge in [ADMIN_BADGE, OPERATOR] {
+        assert_eq!(call(&mut v, badge, request::KEYGEN, alg::ED25519, &[]).0[0], gone);
+    }
+    assert_eq!(call(&mut v, SIGNER, request::SIGN, alg::ED25519, b"m").0[0], gone);
+    for badge in [READER, OPERATOR, SIGNER] {
+        assert_eq!(call(&mut v, badge, request::PUBLIC_KEY, alg::ED25519, &[]).0[0], gone);
+    }
+    // 역할에 없는 연산은 여전히 거절이고, 지우는 것은 그대로 성공함
+    assert_eq!(call(&mut v, ADMIN_BADGE, request::SIGN, alg::ED25519, b"m").0[0], status::DENIED);
+    assert_eq!(call(&mut v, OPERATOR, request::INIT, alg::NONE, &init_body([7; 32], GOOD_INFO)).0[0], status::DENIED);
+    assert_eq!(call(&mut v, OPERATOR, request::ZEROIZE, alg::NONE, &[]).0[0], status::OK);
+    assert_eq!(state_of(&mut v), state::ZEROIZED);
+    assert!(!v.holds_a_secret());
+}
+
+#[test]
+fn a_fresh_vault_and_one_started_again_differ_only_in_the_state() {
+    let (mut fresh, mut again) = (Vault::new(), Vault::retired());
+    assert_eq!(state_of(&mut fresh), state::FRESH);
+    assert_eq!(state_of(&mut again), state::ZEROIZED);
+    let word = |v: &mut Vault| call(v, READER, request::STATUS, alg::NONE, &[]).0;
+    let (a, b) = (word(&mut fresh), word(&mut again));
+    assert_eq!((status_word::built(a[1]), a[2]), (status_word::built(b[1]), b[2]));
+    // 처음 상태의 볼트만 시드를 받음(알고리즘이 있는 이미지에서)
+    let body = init_body([7; 32], GOOD_INFO);
+    let took = call(&mut fresh, ADMIN_BADGE, request::INIT, alg::NONE, &body).0[0];
+    assert_eq!(took, if cfg!(feature = "ed25519") { status::OK } else { status::UNSUPPORTED });
+    assert_eq!(call(&mut again, ADMIN_BADGE, request::INIT, alg::NONE, &body).0[0], status::DENIED);
+}
+
 #[cfg(not(feature = "ed25519"))]
 #[test]
 fn without_an_algorithm_the_vault_takes_no_seed_and_serves_nothing() {

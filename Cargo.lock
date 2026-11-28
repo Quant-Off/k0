@@ -212,6 +212,10 @@ name = "k0-slice"
 version = "0.1.0"
 
 [[package]]
+name = "k0-sup"
+version = "0.1.0"
+
+[[package]]
 name = "k0-task"
 version = "0.1.0"
 dependencies = [
@@ -266,6 +270,7 @@ name = "root-task"
 version = "0.1.0"
 dependencies = [
  "k0-abi",
+ "k0-sup",
  "k0-term",
  "k0-vault",
 ]

@@ -208,12 +208,19 @@ fn put_hex(v: u64) {
 
 /// 검증 실패를 출력하고 태스크를 끝내는 함수입니다. 복귀하지 않습니다.
 ///
+/// 루트 태스크 자신만 부릅니다. 격리된 태스크의 진입점은 static을 볼 수 없어
+/// 이 함수를 쓰지 않습니다.
+///
 /// # Arguments
 /// `step` - 실패한 검증 단계 이름
 fn fail(step: &str) -> ! {
     put_str("root: FAIL ");
     put_str(step);
     put_str("\n");
+    // 서비스의 볼트가 시드를 받은 뒤라면, 감독자 없이 키가 남지 않게 끝나기
+    // 전에 볼트의 메모리를 지우기를 시도함
+    #[cfg(all(feature = "terminal", feature = "vault"))]
+    service::scrub_on_failure();
     sys1(syscall::EXIT, 1);
     loop {
         core::hint::spin_loop();

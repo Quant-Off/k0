@@ -1,0 +1,10 @@
+[package]
+name = "k0-sup"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 의존하는 크레이트가 없습니다. 시스템 콜도 쓰지 않으므로 호스트에서 그대로
+# 시험합니다.
+[dependencies]

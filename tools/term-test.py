@@ -41,7 +41,10 @@ KNOWN_KEYS = (
     b"d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
     b"3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29",
 )
-FAIL_RE = re.compile(rb"root: FAIL|k0: EXCEPTION|k0: PANIC|k0: FATAL|k0: UNEXPECTED|k0: task fault|k0: all tasks|k0: tick ")
+# 프롬프트가 뜬 뒤에는 루트 태스크의 줄이 하나도 없어야 함. 감독자는 서비스가
+# 끝났을 때만 줄을 내므로, 멀쩡한 세션에서 `root: ` 줄이 보이면 일어나지 않아야
+# 할 재시작이 일어난 것임
+FAIL_RE = re.compile(rb"root: |k0: EXCEPTION|k0: PANIC|k0: FATAL|k0: UNEXPECTED|k0: task fault|k0: all tasks|k0: tick ")
 
 
 class Failure(Exception):
