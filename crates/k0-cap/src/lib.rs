@@ -11,7 +11,9 @@
 //! 자기 CNode를 가지므로, 슬롯 번호는 호출한 태스크의 CNode 안에서만 의미를
 //! 갖습니다. 슬롯들은 파생 리스트(전위 순서의 이중 연결 리스트 + 깊이)로
 //! 엮입니다. 복사본은 원본의 자식이고, 재분류로 생긴 케이퍼빌리티는 그
-//! untyped의 자식입니다. 삭제와 회수는 자손을 남기지 않으므로 자식이 부모보다
+//! untyped의 자식입니다. untyped에서 잘라낸 더 작은 untyped(분할)도 그
+//! untyped의 자식이라, 부모를 회수하면 그 아래에서 만든 것과 함께 사라집니다.
+//! 삭제와 회수는 자손을 남기지 않으므로 자식이 부모보다
 //! 오래 살 수 없고, 오브젝트의 원본(ORIGINAL) 케이퍼빌리티가 사라진 채로
 //! 복사본만 남는 일이 없습니다. 원본이 지워지는 순간이 오브젝트의 종료
 //! 시점입니다. 다만 한 번의 호출 안에서의 순서는 보장하지 않습니다. 조상을
@@ -181,6 +183,8 @@ pub enum CapError {
     BadBadge,
     /// 파생 깊이 상한 초과
     TooDeep,
+    /// 크기 인자가 0
+    BadSize,
     /// 호출자의 메모리 준비(별칭 매핑/소거) 실패
     PrepFailed,
     /// 부트스트랩 입력 구간이 잘못됨
@@ -701,6 +705,93 @@ pub unsafe fn retype(
             },
         )?;
         let w = encode(&cap);
+        (*dest).w = [w[0] | FLAG_ORIGINAL, w[1], w[2], w[3]];
+        link_after(ut, dest, depth);
+    }
+    Ok(())
+}
+
+/// untyped에서 더 작은 자식 untyped를 잘라내는 함수입니다.
+///
+/// 자리는 [retype]과 같은 규칙으로 정합니다. 워터마크를 그래뉼로 올림 정렬한
+/// 위치에서 `granules`개의 그래뉼을 잘라내고, 부모에 자손이 하나도 없으면
+/// 워터마크를 처음으로 되돌린 뒤에 자릅니다. 자식은 부모의 워터마크 아래에
+/// 놓인 자손이므로 부모는 자식이 살아 있는 동안 그 구간을 다시 내주지
+/// 않습니다. 자식의 마지막 그래뉼까지 오브젝트가 될 수 있어야 하므로 자식에서
+/// 나오는 오브젝트의 수는 정확히 `granules`입니다. 자식은 원본 표시를 달고
+/// 부모 바로 뒤에 깊이 + 1로 들어갑니다. untyped는 복사할 수 없으므로 한
+/// 구간의 워터마크는 언제나 하나입니다.
+///
+/// 메모리는 읽지도 쓰지도 않고 커널 자원도 쓰지 않습니다. 모든 검사는 첫
+/// 기록보다 앞에 있어서 실패 경로에서는 상태가 일절 변하지 않습니다.
+///
+/// # Arguments
+/// `ut` - 원본 untyped가 든 슬롯
+/// `dest` - 자식 untyped를 받을 빈 슬롯
+/// `granules` - 자식의 크기(그래뉼 수, 1 이상)
+/// `granule` - 플랫폼 그래뉼(2의 거듭제곱)
+///
+/// # Errors
+/// untyped 아님은 `NotUntyped`, 목적지 점유는 `Occupied`, 크기 0은 `BadSize`,
+/// 공간 부족과 산술 넘침은 `Exhausted`, 깊이 초과는 `TooDeep`
+///
+/// # Safety
+/// 두 슬롯 모두 [read]의 조건을 만족해야 합니다.
+pub unsafe fn split(ut: *mut Slot, dest: *mut Slot, granules: u64, granule: u64) -> Result<(), CapError> {
+    // SAFETY: 함수 계약을 중계함
+    let src = unsafe { read(ut) }?.ok_or(CapError::NotUntyped)?;
+    let Cap::Untyped { base, size, used } = src.cap else {
+        return Err(CapError::NotUntyped);
+    };
+    // SAFETY: 함수 계약을 중계함
+    if unsafe { read(dest) }?.is_some() {
+        return Err(CapError::Occupied);
+    }
+    if granules == 0 {
+        return Err(CapError::BadSize);
+    }
+    if granule < SLOT_SIZE as u64 || !granule.is_power_of_two() {
+        return Err(CapError::Exhausted);
+    }
+    // 자손이 없으면 이 구간에 살아 있는 것이 없으므로 처음부터 다시 자름
+    // SAFETY: 함수 계약을 중계함
+    let used = if unsafe { has_descendants(ut) } { used } else { 0 };
+
+    let mark = base.checked_add(used).ok_or(CapError::Exhausted)?;
+    let carve = mark.checked_add(granule - 1).ok_or(CapError::Exhausted)? & !(granule - 1);
+    let bytes = granules.checked_mul(granule).ok_or(CapError::Exhausted)?;
+    let carve_end = carve.checked_add(bytes).ok_or(CapError::Exhausted)?;
+    let end = base.checked_add(size).ok_or(CapError::Corrupt)?;
+    if carve_end > end {
+        return Err(CapError::Exhausted);
+    }
+    // 자식의 마지막 그래뉼도 오브젝트의 PA로 인코딩될 수 있어야 함. 그래야
+    // 자식의 그래뉼 수가 곧 거기서 나오는 오브젝트의 수임
+    if (carve_end - granule) & !BASE_MASK != 0 {
+        return Err(CapError::Exhausted);
+    }
+    // SAFETY: 함수 계약대로 ut는 유효함
+    let depth = unsafe { (*ut).depth }
+        .checked_add(1)
+        .filter(|d| *d <= MAX_DEPTH)
+        .ok_or(CapError::TooDeep)?;
+
+    // 확정: 부모의 워터마크를 자식 뒤로 옮기고 자식을 기록
+    // SAFETY: 함수 계약을 중계함, 종류와 base가 같은 갱신임
+    unsafe {
+        update(
+            ut,
+            Cap::Untyped {
+                base,
+                size,
+                used: carve_end - base,
+            },
+        )?;
+        let w = encode(&Cap::Untyped {
+            base: carve,
+            size: bytes,
+            used: 0,
+        });
         (*dest).w = [w[0] | FLAG_ORIGINAL, w[1], w[2], w[3]];
         link_after(ut, dest, depth);
     }

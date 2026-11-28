@@ -101,6 +101,7 @@ extern "C" fn k0_syscall(ctx: &mut Context) {
         nr::CAP_REVOKE => Some(sys_cap_revoke(a[0])),
         nr::PART_SET_TABLE => Some(sys_part_set_table(a[0], a[1], [a[2], a[3], a[4], a[5]])),
         nr::PART_SET_DOMAIN => Some(sys_part_set_domain(a[0], a[1], a[2])),
+        nr::UNTYPED_SPLIT => Some(sys_untyped_split(a[0], a[1], a[2])),
         // IPC는 블록 경로에서 반환 레지스터를 미래의 상대가 기록하므로
         // 핸들러가 ctx 기록까지 직접 책임짐. false는 호출한 태스크가
         // 블록됐는데 준비된 태스크가 없다는 뜻이고, 그때는 커널이 기다림
@@ -428,6 +429,7 @@ fn cap_err(e: CapError) -> i64 {
         CapError::NoRights => err::NO_RIGHTS,
         CapError::BadBadge => err::BAD_BADGE,
         CapError::TooDeep => err::TOO_DEEP,
+        CapError::BadSize => err::BAD_SIZE,
         CapError::PrepFailed | CapError::OutOfSlots | CapError::BadRegion => err::KERNEL_RESOURCE,
         CapError::Corrupt => k0_arch::fatal("cap derivation list corrupt"),
     }
@@ -517,6 +519,31 @@ fn sys_retype(ut: u64, kind: u64, dest: u64) -> i64 {
         };
         // SAFETY: 두 슬롯은 살아 있는 CNode의 범위 안 슬롯이고 접근이 배타적임
         unsafe { k0_cap::retype(ut, dest, kind, k0_mm::GRANULE as u64, prep) }.map_err(cap_err)
+    })())
+}
+
+/// UNTYPED_SPLIT 시스템 콜 처리 함수입니다.
+///
+/// untyped에서 더 작은 자식 untyped를 잘라냅니다. 장부만 바꾸는 연산이라
+/// 별칭 매핑도 소거도 등록부도 건드리지 않고, 커널 자원을 쓰지 않으므로
+/// KERNEL_RESOURCE로 실패하지 않습니다. 잘라낸 메모리는 RETYPE가 오브젝트로
+/// 만들 때 지워집니다. 그래뉼 수 검사는 RETYPE의 타입 검사처럼 슬롯 조회보다
+/// 먼저입니다.
+///
+/// # Arguments
+/// `ut` - untyped 슬롯(x0)
+/// `granules` - 자식의 그래뉼 수(x1)
+/// `dest` - 자식 untyped를 받을 빈 슬롯(x2)
+fn sys_untyped_split(ut: u64, granules: u64, dest: u64) -> i64 {
+    if granules == 0 {
+        return err::BAD_SIZE;
+    }
+    done((|| {
+        let cn = cspace()?;
+        let ut = cn.slot(ut).ok_or(err::BAD_SLOT)?;
+        let dest = cn.slot(dest).ok_or(err::BAD_SLOT)?;
+        // SAFETY: 두 슬롯은 살아 있는 CNode의 범위 안 슬롯이고 접근이 배타적임
+        unsafe { k0_cap::split(ut, dest, granules, k0_mm::GRANULE as u64) }.map_err(cap_err)
     })())
 }
 

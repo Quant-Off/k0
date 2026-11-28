@@ -1216,6 +1216,591 @@ fn deeply_nested_cnodes_are_destroyed_iteratively() {
     });
 }
 
+// 분할: untyped에서 더 작은 untyped를 잘라냄
+
+#[test]
+fn split_carves_an_aligned_child_and_moves_the_parents_watermark() {
+    for g in [4096u64, 16384] {
+        // 구간의 시작이 그래뉼 경계가 아니어도 자식은 경계에서 시작함
+        let (c, next) = filled(&[r(0x4000_0800, 40 * g)], &[]);
+        let n = next as usize;
+        let ut = unsafe { c.add(UT) };
+        let Cap::Untyped { base, size, used: 0 } = cap_at(c, UT) else {
+            unreachable!()
+        };
+        let first = base.next_multiple_of(g);
+        unsafe {
+            split(ut, c.add(n), 5, g).unwrap();
+            let e = get(c, n).unwrap();
+            assert_eq!(e.cap, Cap::Untyped { base: first, size: 5 * g, used: 0 });
+            assert!(e.original && !e.bound);
+            assert_eq!(((*c.add(n)).prev, (*c.add(n)).depth), (ut as u64, 1));
+            assert_eq!((*ut).next, c.add(n) as u64);
+            assert_eq!(cap_at(c, UT), Cap::Untyped { base, size, used: first + 5 * g - base });
+            // 다음 것은 오브젝트든 자식이든 그 자식 바로 뒤에서 나옴
+            retype(ut, c.add(n + 1), ObjKind::Frame, g, |pa| (pa == first + 5 * g).then_some(0)).unwrap();
+            split(ut, c.add(n + 2), 2, g).unwrap();
+            assert_eq!(cap_at(c, n + 2), Cap::Untyped { base: first + 6 * g, size: 2 * g, used: 0 });
+            // 가장 새 자식이 부모 바로 뒤에 놓임
+            assert_eq!((*ut).next, c.add(n + 2) as u64);
+            assert_eq!(cap_at(c, UT), Cap::Untyped { base, size, used: first + 8 * g - base });
+        }
+    }
+}
+
+#[test]
+fn split_refusals_change_nothing() {
+    for g in [4096u64, 16384] {
+        let (c, next) = filled(&[r(0x4000_0000, 8 * g)], &[]);
+        let n = next as usize;
+        let ut = unsafe { c.add(UT) };
+        let state = |s: *mut Slot| unsafe { ((*s).w, (*s).prev, (*s).next, (*s).depth, (*s).aux) };
+        unsafe {
+            // 워터마크가 처음이 아닌 상태에서 봄(일곱 그래뉼이 남음)
+            retype(ut, c.add(n), ObjKind::Frame, g, ok_prep).unwrap();
+            let all = || (state(ut), state(c.add(n)), state(c.add(n + 1)), state(c.add(n + 2)));
+            let before = all();
+            let console = c.add(boot_slot::CONSOLE as usize);
+            let cases = [
+                (ut, c.add(n + 1), 0, CapError::BadSize),
+                (ut, c.add(n + 1), 8, CapError::Exhausted),
+                (ut, c.add(n + 1), u64::MAX, CapError::Exhausted),
+                // 그래뉼 수와 그래뉼의 곱이 64비트를 넘음
+                (ut, c.add(n + 1), u64::MAX / g + 1, CapError::Exhausted),
+                // 곱은 들어가지만 구간보다 훨씬 큼
+                (ut, c.add(n + 1), (1 << 62) / g, CapError::Exhausted),
+                (ut, c.add(n), 1, CapError::Occupied),
+                (ut, ut, 1, CapError::Occupied),
+                (c.add(n + 1), c.add(n + 2), 1, CapError::NotUntyped),
+                (c.add(n), c.add(n + 1), 1, CapError::NotUntyped),
+                (console, c.add(n + 1), 1, CapError::NotUntyped),
+            ];
+            for (src, dst, count, want) in cases {
+                assert_eq!(split(src, dst, count, g), Err(want), "{count} granules");
+                assert_eq!(all(), before, "a refused split changed a slot");
+            }
+            // 검사 순서: 원본의 종류, 목적지, 크기
+            assert_eq!(split(c.add(n), c.add(n), 0, g), Err(CapError::NotUntyped));
+            assert_eq!(split(ut, c.add(n), 0, g), Err(CapError::Occupied));
+            // 그래뉼이 2의 거듭제곱이 아니거나 슬롯보다 작으면 아무것도 자르지 않음
+            assert_eq!(split(ut, c.add(n + 1), 1, 3000), Err(CapError::Exhausted));
+            assert_eq!(split(ut, c.add(n + 1), 1, 32), Err(CapError::Exhausted));
+            assert_eq!(all(), before);
+            // 남은 것 전부는 내줄 수 있고, 그 뒤에는 아무것도 남지 않음
+            split(ut, c.add(n + 1), 7, g).unwrap();
+            assert_eq!(cap_at(c, n + 1), Cap::Untyped { base: 0x4000_0000 + g, size: 7 * g, used: 0 });
+            assert_eq!(split(ut, c.add(n + 2), 1, g), Err(CapError::Exhausted));
+            assert_eq!(
+                retype(ut, c.add(n + 2), ObjKind::Frame, g, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+        }
+    }
+}
+
+#[test]
+fn split_near_the_top_of_the_address_space_does_not_overflow() {
+    let c = node(8);
+    unsafe {
+        // 워터마크를 올림 정렬하는 덧셈이 넘침
+        let low = Cap::Untyped { base: u64::MAX - G + 2, size: G - 2, used: 0 };
+        insert_root(c.add(1), low).unwrap();
+        for count in [1, 2, u64::MAX / G, u64::MAX] {
+            assert_eq!(split(c.add(1), c.add(2), count, G), Err(CapError::Exhausted));
+        }
+        assert_eq!((get(c, 2), cap_at(c, 1)), (None, low));
+
+        // 정렬은 되지만 자식의 끝이 넘치거나 인코딩 범위 밖임
+        let top = Cap::Untyped { base: u64::MAX - 4 * G + 1, size: 4 * G - 1, used: 0 };
+        insert_root(c.add(3), top).unwrap();
+        for count in [1, 3, 4, 5, u64::MAX / G] {
+            assert_eq!(split(c.add(3), c.add(4), count, G), Err(CapError::Exhausted));
+        }
+        assert_eq!((get(c, 4), cap_at(c, 3)), (None, top));
+    }
+}
+
+#[test]
+fn a_child_beyond_the_encodable_range_is_refused() {
+    let c = node(8);
+    unsafe {
+        // 오브젝트의 주소로 쓸 수 있는 마지막 두 그래뉼과 그 뒤의 두 그래뉼
+        let top = 1u64 << 48;
+        insert_root(c.add(1), Cap::Untyped { base: top - 2 * G, size: 4 * G, used: 0 }).unwrap();
+        // 마지막 그래뉼이 오브젝트가 될 수 없는 자식은 만들지 않음
+        assert_eq!(split(c.add(1), c.add(2), 3, G), Err(CapError::Exhausted));
+        assert_eq!(split(c.add(1), c.add(2), 4, G), Err(CapError::Exhausted));
+        assert_eq!(get(c, 2), None);
+        // 범위 안의 둘은 자를 수 있고, 거기서 정확히 오브젝트 둘이 나옴
+        split(c.add(1), c.add(2), 2, G).unwrap();
+        retype(c.add(2), c.add(3), ObjKind::Frame, G, |pa| (pa == top - 2 * G).then_some(0)).unwrap();
+        retype(c.add(2), c.add(4), ObjKind::Frame, G, |pa| (pa == top - G).then_some(0)).unwrap();
+        assert_eq!(
+            retype(c.add(2), c.add(5), ObjKind::Frame, G, |_| panic!("prep must not run")),
+            Err(CapError::Exhausted)
+        );
+        // 부모에 남은 두 그래뉼은 오브젝트도 자식도 될 수 없음
+        assert_eq!(split(c.add(1), c.add(5), 1, G), Err(CapError::Exhausted));
+        assert_eq!(
+            retype(c.add(1), c.add(5), ObjKind::Frame, G, |_| panic!("prep must not run")),
+            Err(CapError::Exhausted)
+        );
+    }
+}
+
+#[test]
+fn a_child_yields_exactly_its_granules_and_the_parent_keeps_the_rest() {
+    for g in [4096u64, 16384] {
+        let (c, next) = filled(&[r(0x4000_0000, 12 * g)], &[]);
+        let n = next as usize;
+        let ut = unsafe { c.add(UT) };
+        unsafe {
+            split(ut, c.add(n), 5, g).unwrap();
+            let child = c.add(n);
+            let mut seen = Vec::new();
+            for i in 0..5 {
+                retype(child, c.add(n + 1 + i), ObjKind::Frame, g, |pa| {
+                    seen.push(pa);
+                    Some(0)
+                })
+                .unwrap();
+            }
+            assert_eq!(seen, (0..5).map(|i| 0x4000_0000 + i * g).collect::<Vec<_>>());
+            assert_eq!(
+                retype(child, c.add(n + 6), ObjKind::Frame, g, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+            assert_eq!(split(child, c.add(n + 6), 1, g), Err(CapError::Exhausted));
+            // 자식이 다 찼어도 부모에는 나머지 일곱이 그대로 있음
+            let mut rest = Vec::new();
+            for i in 0..7 {
+                retype(ut, c.add(n + 6 + i), ObjKind::Frame, g, |pa| {
+                    rest.push(pa);
+                    Some(0)
+                })
+                .unwrap();
+            }
+            assert_eq!(rest, (5..12).map(|i| 0x4000_0000 + i * g).collect::<Vec<_>>());
+            assert_eq!(
+                retype(ut, c.add(n + 13), ObjKind::Frame, g, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+        }
+    }
+}
+
+#[test]
+fn children_and_objects_of_one_parent_never_overlap() {
+    let mut rng = Rng(0x6A09_E667_F3BC_C908);
+    let (mut cuts, mut frames) = (0, 0);
+    for g in [4096u64, 16384] {
+        for _ in 0..200 {
+            let memory = [r(0x4000_0000 + rng.below(3) * 0x800, g * (8 + rng.below(40)))];
+            let (c, next) = filled_n(160, &memory, &[]);
+            let Cap::Untyped { base, size, .. } = cap_at(c, UT) else {
+                unreachable!()
+            };
+            // (슬롯, 구간의 시작과 끝, 거기서 잘라낸 구간들)
+            let mut uts = vec![(UT, base, base + size, Vec::<(u64, u64)>::new())];
+            let mut objects = Vec::new();
+            let mut dest = next as usize;
+            for _ in 0..120 {
+                let k = rng.below(uts.len() as u64) as usize;
+                let (slot, lo, hi) = (uts[k].0, uts[k].1, uts[k].2);
+                let (from, to) = if rng.below(3) == 0 {
+                    let count = 1 + rng.below(4);
+                    match unsafe { split(c.add(slot), c.add(dest), count, g) } {
+                        Ok(()) => {
+                            let Cap::Untyped { base, size, used } = cap_at(c, dest) else {
+                                unreachable!()
+                            };
+                            assert_eq!((size, used), (count * g, 0));
+                            uts.push((dest, base, base + size, Vec::new()));
+                            cuts += 1;
+                            (base, base + size)
+                        }
+                        Err(CapError::Exhausted) => continue,
+                        Err(e) => panic!("unexpected {e:?}"),
+                    }
+                } else {
+                    let mut at = None;
+                    match unsafe {
+                        retype(c.add(slot), c.add(dest), ObjKind::Frame, g, |pa| {
+                            at = Some(pa);
+                            Some(0)
+                        })
+                    } {
+                        Ok(()) => {
+                            let pa = at.unwrap();
+                            objects.push(pa);
+                            frames += 1;
+                            (pa, pa + g)
+                        }
+                        Err(CapError::Exhausted) => continue,
+                        Err(e) => panic!("unexpected {e:?}"),
+                    }
+                };
+                dest += 1;
+                assert!(from % g == 0 && from >= lo && to <= hi, "a carve left its untyped");
+                assert!(uts[k].3.iter().all(|&(a, b)| to <= a || from >= b), "two carves of one untyped overlap");
+                uts[k].3.push((from, to));
+            }
+            // 어느 untyped에서 나왔든 오브젝트끼리는 겹치지 않음
+            objects.sort_unstable();
+            assert!(objects.windows(2).all(|w| w[0] + g <= w[1]), "two objects share a granule");
+        }
+    }
+    assert!(cuts > 2_000 && frames > 5_000, "only {cuts} splits and {frames} objects");
+}
+
+#[test]
+fn revoking_a_child_restarts_the_child_and_not_the_parent() {
+    for g in [4096u64, 16384] {
+        let (c, next) = filled(&[r(0x4000_0000, 12 * g)], &[]);
+        let n = next as usize;
+        let ut = unsafe { c.add(UT) };
+        let mut log = Log::default();
+        unsafe {
+            retype(ut, c.add(n), ObjKind::Frame, g, ok_prep).unwrap();
+            split(ut, c.add(n + 1), 4, g).unwrap();
+            let child = c.add(n + 1);
+            for i in 0..4 {
+                retype(child, c.add(n + 2 + i), ObjKind::Endpoint, g, ok_prep).unwrap();
+            }
+            copy(c.add(n + 2), c.add(n + 6), rights::R, 0, false).unwrap();
+            let parent = (*ut).w;
+            revoke(child, &mut log).unwrap();
+            // 자식 아래의 것만 사라짐: 원본 넷과 사본 하나
+            assert_eq!(log.removed.len(), 5);
+            assert_eq!(log.removed.iter().filter(|r| r.1).count(), 4);
+            for i in 2..7 {
+                assert_eq!(get(c, n + i), None);
+            }
+            // 자식은 남고, 부모의 워터마크와 부모의 다른 자식은 그대로임
+            assert!(get(c, n + 1).is_some() && get(c, n).is_some());
+            assert_eq!((*ut).w, parent);
+            assert!(!has_descendants(child) && has_descendants(ut));
+            // 자식은 자기 구간의 처음부터 다시 나가고, 부모는 자식 뒤에서 이어짐
+            retype(child, c.add(n + 2), ObjKind::Tcb, g, |pa| (pa == 0x4000_0000 + g).then_some(0)).unwrap();
+            retype(ut, c.add(n + 3), ObjKind::Frame, g, |pa| (pa == 0x4000_0000 + 5 * g).then_some(0)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn deleting_a_child_returns_nothing_until_the_parent_is_empty() {
+    for g in [4096u64, 16384] {
+        let (c, next) = filled(&[r(0x4000_0000, 6 * g)], &[]);
+        let n = next as usize;
+        let ut = unsafe { c.add(UT) };
+        let mut log = Log::default();
+        let full = |dest: *mut Slot| unsafe {
+            retype(ut, dest, ObjKind::Frame, g, |_| panic!("prep must not run")) == Err(CapError::Exhausted)
+                && split(ut, dest, 1, g) == Err(CapError::Exhausted)
+        };
+        unsafe {
+            retype(ut, c.add(n), ObjKind::Frame, g, ok_prep).unwrap();
+            split(ut, c.add(n + 1), 4, g).unwrap();
+            retype(ut, c.add(n + 2), ObjKind::Frame, g, ok_prep).unwrap();
+            assert!(full(c.add(n + 3)));
+            retype(c.add(n + 1), c.add(n + 3), ObjKind::Frame, g, ok_prep).unwrap();
+            delete(c.add(n + 1), &mut log).unwrap();
+            assert_eq!((get(c, n + 1), get(c, n + 3)), (None, None));
+            // 자식의 네 그래뉼은 부모에게 돌아오지 않음
+            assert!(full(c.add(n + 3)));
+            delete(c.add(n), &mut log).unwrap();
+            assert!(full(c.add(n + 3)), "one object of the parent is still alive");
+            // 부모에서 나온 것이 하나도 남지 않으면 전부가 한꺼번에 돌아옴
+            delete(c.add(n + 2), &mut log).unwrap();
+            split(ut, c.add(n + 3), 6, g).unwrap();
+            assert_eq!(cap_at(c, n + 3), Cap::Untyped { base: 0x4000_0000, size: 6 * g, used: 0 });
+        }
+    }
+}
+
+#[test]
+fn a_child_cannot_be_copied_and_moves_with_its_subtree() {
+    let (c, next) = filled(&[r(0x4000_0000, 8 * G)], &[]);
+    let n = next as usize;
+    let other = node(16);
+    let mut log = Log::default();
+    unsafe {
+        let ut = c.add(UT);
+        split(ut, c.add(n), 4, G).unwrap();
+        // 구간마다 워터마크는 하나: 사본을 만들 수 없음
+        assert_eq!(copy(c.add(n), c.add(n + 1), rights::ALL, 0, false), Err(CapError::NotCopyable));
+        assert_eq!(copy(c.add(n), c.add(n + 1), rights::ALL, 0, true), Err(CapError::NotCopyable));
+        assert_eq!(get(c, n + 1), None);
+        retype(c.add(n), c.add(n + 1), ObjKind::Endpoint, G, ok_prep).unwrap();
+        split(c.add(n), c.add(n + 2), 1, G).unwrap();
+        // 다른 CNode로 옮기면 워터마크와 깊이와 자손이 그대로 따라감
+        let before = get(c, n);
+        move_cap(c.add(n), other.add(5)).unwrap();
+        assert_eq!(get(c, n), None);
+        assert_eq!(get(other, 5), before);
+        assert_eq!((*other.add(5)).depth, 1);
+        assert!(has_descendants(other.add(5)));
+        // 옮긴 자리에서 이어서 잘라냄
+        retype(other.add(5), other.add(6), ObjKind::Frame, G, |pa| (pa == 0x4000_0000 + 2 * G).then_some(0)).unwrap();
+        // 부모를 회수하면 옮겨 간 자식과 그 아래의 것이 전부 사라짐
+        revoke(ut, &mut log).unwrap();
+        assert_eq!((get(other, 5), get(other, 6), get(c, n + 1), get(c, n + 2)), (None, None, None, None));
+        assert_eq!(log.removed.len(), 4);
+    }
+}
+
+#[test]
+fn revoking_an_ancestor_removes_nested_children_and_their_objects() {
+    let (c, next) = filled(&[r(0x4000_0000, 16 * G)], &[]);
+    let n = next as usize;
+    let mut log = Log::default();
+    unsafe {
+        let ut = c.add(UT);
+        // A는 여덟 그래뉼, B는 A의 앞쪽 넷, C는 B 전체. 셋 다 같은 자리에서 시작함
+        split(ut, c.add(n), 8, G).unwrap();
+        split(c.add(n), c.add(n + 1), 4, G).unwrap();
+        split(c.add(n + 1), c.add(n + 2), 4, G).unwrap();
+        assert_eq!(cap_at(c, n + 1), Cap::Untyped { base: 0x4000_0000, size: 4 * G, used: 4 * G });
+        assert_eq!(cap_at(c, n + 2), Cap::Untyped { base: 0x4000_0000, size: 4 * G, used: 0 });
+        assert_eq!(((*c.add(n)).depth, (*c.add(n + 1)).depth, (*c.add(n + 2)).depth), (1, 2, 3));
+        // 전부를 내준 B는 더 자를 수 없고, 같은 구간의 C만 자를 수 있음
+        assert_eq!(
+            retype(c.add(n + 1), c.add(n + 3), ObjKind::Frame, G, |_| panic!("prep must not run")),
+            Err(CapError::Exhausted)
+        );
+        retype(c.add(n + 2), c.add(n + 3), ObjKind::Frame, G, |pa| (pa == 0x4000_0000).then_some(0)).unwrap();
+        retype(c.add(n), c.add(n + 4), ObjKind::Frame, G, |pa| (pa == 0x4000_0000 + 4 * G).then_some(0)).unwrap();
+        // A를 회수하면 B, C와 두 프레임이 사라지고 A는 남음
+        revoke(c.add(n), &mut log).unwrap();
+        for i in 1..5 {
+            assert_eq!(get(c, n + i), None);
+        }
+        assert_eq!(log.removed.len(), 4);
+        assert!(log.removed.iter().all(|r| r.1 && !r.2));
+        assert_eq!(log.removed.iter().filter(|r| matches!(r.0, Cap::Untyped { .. })).count(), 2);
+        assert!(get(c, n).is_some() && !has_descendants(c.add(n)) && has_descendants(ut));
+        // 맨 위를 삭제하면 A도 사라짐
+        delete(ut, &mut log).unwrap();
+        assert_eq!((get(c, n), get(c, UT)), (None, None));
+    }
+}
+
+#[test]
+fn split_depth_is_bounded() {
+    let (c, _) = filled(&[r(0x4000_0000, 16 * G)], &[]);
+    unsafe {
+        (*c.add(UT)).depth = MAX_DEPTH;
+        let before = (*c.add(UT)).w;
+        assert_eq!(split(c.add(UT), c.add(20), 1, G), Err(CapError::TooDeep));
+        assert_eq!(get(c, 20), None);
+        assert_eq!((*c.add(UT)).w, before);
+        // 상한에 닿는 자식까지는 만들 수 있고, 그 자식은 더 자를 수 없음
+        (*c.add(UT)).depth = MAX_DEPTH - 1;
+        split(c.add(UT), c.add(20), 2, G).unwrap();
+        assert_eq!((*c.add(20)).depth, MAX_DEPTH);
+        assert_eq!(split(c.add(20), c.add(21), 1, G), Err(CapError::TooDeep));
+        assert_eq!(
+            retype(c.add(20), c.add(21), ObjKind::Frame, G, |_| panic!("prep must not run")),
+            Err(CapError::TooDeep)
+        );
+        assert_eq!(get(c, 21), None);
+    }
+}
+
+#[test]
+fn removing_a_child_untyped_reports_it_once_as_an_original() {
+    let (c, next) = filled(&[r(0x4000_0000, 8 * G)], &[]);
+    let n = next as usize;
+    let mut log = Log::default();
+    unsafe {
+        split(c.add(UT), c.add(n), 3, G).unwrap();
+        retype(c.add(n), c.add(n + 1), ObjKind::Frame, G, ok_prep).unwrap();
+        delete(c.add(n), &mut log).unwrap();
+        // 프레임 하나와 자식 untyped 하나, 각각 한 번씩
+        assert_eq!(log.removed.len(), 2);
+        let child = Cap::Untyped { base: 0x4000_0000, size: 3 * G, used: G };
+        assert_eq!(log.removed.iter().filter(|r| r.0 == child).collect::<Vec<_>>(), [&(child, true, false)]);
+        // 이미 사라진 슬롯을 다시 지워도 아무것도 알리지 않음
+        delete(c.add(n), &mut log).unwrap();
+        assert_eq!(log.removed.len(), 2);
+    }
+}
+
+#[test]
+fn the_supervisor_recipe_reuses_the_slab_in_place() {
+    for g in [4096u64, 16384] {
+        let mut w = World::with(g, 32);
+        let root = w.root();
+        let at = |i: u64| 0x4000_0000 + i * g;
+        unsafe {
+            // 슬랩은 감독자의 CNode에 남음
+            w.cut(root.add(UT), root.add(10), 16);
+            let slab = root.add(10);
+            for round in 0..3 {
+                // 서비스의 뼈대: CNode, TCB, 주소 공간. TCB는 둘에 묶임
+                let (c_pa, c) = w.make(slab, root.add(11), ObjKind::CNode);
+                let (t_pa, t) = w.make(slab, root.add(12), ObjKind::Tcb);
+                let (a_pa, _) = w.make(slab, root.add(13), ObjKind::AddrSpace);
+                copy_pair_bound(root.add(11), t.add(1), root.add(13), t.add(2)).unwrap();
+                // 예산: 슬랩의 나머지에서 잘라 서비스의 CNode로 옮김
+                w.cut(slab, root.add(14), 8);
+                move_cap(root.add(14), c.add(2)).unwrap();
+                // 서비스가 예산으로 하는 일: 오브젝트, 사본, 다시 자르기
+                let (f_pa, _) = w.make(c.add(2), c.add(3), ObjKind::Frame);
+                copy(c.add(3), c.add(4), rights::R, 0, false).unwrap();
+                w.cut(c.add(2), c.add(5), 2);
+                let (e_pa, _) = w.make(c.add(5), c.add(6), ObjKind::Endpoint);
+                w.check();
+                // 회차마다 같은 자리가 나옴
+                assert_eq!([c_pa, t_pa, a_pa, f_pa, e_pa], [0, 1, 2, 3, 4].map(at), "round {round}");
+                // 슬랩에는 뼈대 셋과 예산 여덟 뒤의 다섯이 남아 있음
+                let (rest, _) = w.make(slab, root.add(15), ObjKind::Frame);
+                assert_eq!(rest, at(11));
+                // 재시작: 슬랩을 회수하면 한 번에 전부 사라지고 슬랩은 남음
+                revoke(slab, &mut w).unwrap();
+                w.check();
+                for pa in [c_pa, t_pa, a_pa, f_pa, e_pa, rest] {
+                    assert!(!w.objs.contains(&(2, pa)), "round {round}");
+                }
+                assert!(w.torn.contains(&(t as u64)));
+                assert!(read(slab).unwrap().is_some() && !has_descendants(slab));
+                for i in 11..16 {
+                    assert_eq!(get(root, i), None);
+                }
+                assert_eq!(w.uts.get(&(at(0), 16 * g)), Some(&1));
+                assert!(!w.uts.contains_key(&(at(3), 8 * g)), "the budget went with the slab");
+            }
+            // 슬랩 밖의 부모는 슬랩 뒤에서 이어짐
+            let (pa, _) = w.make(root.add(UT), root.add(11), ObjKind::Frame);
+            assert_eq!(pa, at(16));
+            w.check();
+        }
+    }
+}
+
+#[test]
+fn revoking_a_child_parked_under_itself_deletes_it() {
+    for g in [4096u64, 16384] {
+        let mut w = World::with(g, 16);
+        let root = w.root();
+        unsafe {
+            // 자식에서 CNode를 만들고 자식 자신을 그 안에 둠
+            w.cut(root.add(UT), root.add(10), 4);
+            let (y_pa, y) = w.make(root.add(10), root.add(11), ObjKind::CNode);
+            move_cap(root.add(10), y.add(2)).unwrap();
+            w.check();
+            // 그 슬롯으로 회수: CNode가 종료되고, 그 안을 비우면서 자식도 삭제됨
+            revoke(y.add(2), &mut w).unwrap();
+            w.check();
+            assert!(!w.objs.contains(&(2, y_pa)));
+            assert!(read(y.add(2)).unwrap().is_none(), "the child was deleted by its own revoke");
+            assert!(!w.uts.contains_key(&(0x4000_0000, 4 * g)));
+            // 부모에는 자손이 없으므로 처음부터 다시 나감
+            assert!(!has_descendants(root.add(UT)));
+            let (pa, _) = w.make(root.add(UT), root.add(10), ObjKind::Frame);
+            assert_eq!(pa, 0x4000_0000);
+            w.check();
+        }
+    }
+}
+
+#[test]
+fn revoking_a_child_deletes_a_parent_parked_under_it() {
+    for g in [4096u64, 16384] {
+        let mut w = World::with(g, 16);
+        let root = w.root();
+        unsafe {
+            // 슬랩에서 예산을 자르고, 예산에서 만든 CNode 안에 슬랩을 둠
+            w.cut(root.add(UT), root.add(10), 8);
+            w.cut(root.add(10), root.add(11), 4);
+            let (f_pa, _) = w.make(root.add(10), root.add(12), ObjKind::Frame);
+            let (y_pa, y) = w.make(root.add(11), root.add(13), ObjKind::CNode);
+            move_cap(root.add(10), y.add(3)).unwrap();
+            w.check();
+            // 예산을 회수: CNode가 종료되면서 그 안의 슬랩이 삭제되고, 슬랩의
+            // 자손인 예산 자신과 슬랩의 다른 자식도 함께 사라짐
+            revoke(root.add(11), &mut w).unwrap();
+            w.check();
+            assert!(!w.objs.contains(&(2, y_pa)) && !w.objs.contains(&(2, f_pa)));
+            assert!(read(root.add(11)).unwrap().is_none(), "the revoked child went with its parent");
+            assert_eq!(w.uts.len(), 2, "only the boot untypeds are left");
+            assert!(!has_descendants(root.add(UT)));
+        }
+    }
+}
+
+#[test]
+fn scrubbing_a_revoked_child_needs_its_granules_held() {
+    for g in [4096u64, 16384] {
+        let (c, next) = filled(&[r(0x4000_0000, 12 * g)], &[]);
+        let n = next as usize;
+        let mut log = Log::default();
+        let first = 0x4000_0000 + g;
+        unsafe {
+            let ut = c.add(UT);
+            retype(ut, c.add(n), ObjKind::Frame, g, ok_prep).unwrap();
+            split(ut, c.add(n + 1), 6, g).unwrap();
+            let slab = c.add(n + 1);
+            // 하나씩 만들고 지우면 그때마다 자손이 없어져 첫 그래뉼만 다시 나옴
+            for _ in 0..6 {
+                retype(slab, c.add(n + 2), ObjKind::Frame, g, |pa| (pa == first).then_some(0)).unwrap();
+                delete(c.add(n + 2), &mut log).unwrap();
+            }
+            // 전부 쥔 채로 만들면 그래뉼마다 한 번씩, 정확히 여섯 번 나오고 끝남
+            let mut seen = Vec::new();
+            for i in 0..6 {
+                retype(slab, c.add(n + 2 + i), ObjKind::Frame, g, |pa| {
+                    seen.push(pa);
+                    Some(0)
+                })
+                .unwrap();
+            }
+            assert_eq!(seen, (0..6).map(|i| first + i * g).collect::<Vec<_>>());
+            assert_eq!(
+                retype(slab, c.add(n + 8), ObjKind::Frame, g, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+            // 하나를 쥐고 나머지를 하나씩 만들고 지워도 끝까지 감
+            revoke(slab, &mut log).unwrap();
+            retype(slab, c.add(n + 2), ObjKind::Frame, g, |pa| (pa == first).then_some(0)).unwrap();
+            for i in 1..6 {
+                retype(slab, c.add(n + 3), ObjKind::Frame, g, |pa| (pa == first + i * g).then_some(0)).unwrap();
+                delete(c.add(n + 3), &mut log).unwrap();
+            }
+            assert_eq!(
+                retype(slab, c.add(n + 3), ObjKind::Frame, g, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+        }
+    }
+}
+
+#[test]
+fn a_very_deep_chain_of_nested_children_is_deleted_iteratively() {
+    on_small_stack(|| {
+        const N: usize = 60_000;
+        let c = node(N + 8);
+        let mut log = Log::default();
+        unsafe {
+            // 그래뉼 하나짜리 untyped를 층마다 통째로 자식에게 줌
+            insert_root(c.add(1), Cap::Untyped { base: 0x4000_0000, size: G, used: 0 }).unwrap();
+            for i in 1..N {
+                split(c.add(i), c.add(i + 1), 1, G).unwrap();
+            }
+            assert_eq!((*c.add(N)).depth, N as u64 - 1);
+            // 오브젝트는 맨 아래 것에서만 나옴
+            assert_eq!(
+                retype(c.add(1), c.add(N + 1), ObjKind::Frame, G, |_| panic!("prep must not run")),
+                Err(CapError::Exhausted)
+            );
+            retype(c.add(N), c.add(N + 1), ObjKind::Frame, G, ok_prep).unwrap();
+            delete(c.add(1), &mut log).unwrap();
+        }
+        assert_eq!(log.removed.len(), N + 1);
+        assert_eq!((get(c, N), get(c, N + 1)), (None, None));
+    });
+}
+
 // 무작위 연산열에 대한 모델 검사
 
 const ROOT_N: usize = 48;
@@ -1256,6 +1841,16 @@ struct World {
     /// 한 번이라도 오브젝트였던 PA와, 그런 자리를 다시 잘라낸 횟수
     ever: BTreeSet<u64>,
     reused: u64,
+    /// 살아 있는 untyped: (base, size) -> 그 구간을 가리키는 케이퍼빌리티 수.
+    /// 자식이 부모와 같은 자리에서 시작하거나 부모 전체를 차지할 수 있어서
+    /// 주소만으로는 구별되지 않음
+    uts: BTreeMap<(u64, u64), u32>,
+    /// 성공한 분할, 그중 자식을 다시 자른 것
+    splits: u64,
+    nested: u64,
+    /// 자식 untyped에서 만든 오브젝트, 그중 전에 쓰인 자리를 다시 쓴 것
+    child_objs: u64,
+    child_reused: u64,
 }
 
 impl Env for World {
@@ -1279,7 +1874,15 @@ impl Env for World {
             self.torn.insert(owner.0 as u64);
         }
         if r.original {
-            assert!(self.objs.remove(&ident(&r.cap)), "object finalized twice: {:?}", r.cap);
+            if let Cap::Untyped { base, size, .. } = r.cap {
+                let n = self.uts.get_mut(&(base, size)).expect("an untyped that was never made is removed");
+                *n -= 1;
+                if *n == 0 {
+                    self.uts.remove(&(base, size));
+                }
+            } else {
+                assert!(self.objs.remove(&ident(&r.cap)), "object finalized twice: {:?}", r.cap);
+            }
             self.finalized += 1;
         }
     }
@@ -1304,6 +1907,11 @@ impl World {
             r(0x5000_0000, granule * (2 + rng.below(6))),
         ];
         unsafe { bootstrap(&cref(root, ROOT_N), &BOOT, &memory, &[]) }.unwrap();
+        World::adopt(granule, root)
+    }
+
+    /// 부트스트랩을 마친 루트 CNode에서 모형을 만드는 함수입니다.
+    fn adopt(granule: u64, root: *mut Slot) -> Self {
         let mut w = World {
             granule,
             containers: BTreeMap::new(),
@@ -1313,13 +1921,24 @@ impl World {
             finalized: 0,
             ever: BTreeSet::new(),
             reused: 0,
+            uts: BTreeMap::new(),
+            splits: 0,
+            nested: 0,
+            child_objs: 0,
+            child_reused: 0,
         };
         w.containers.insert(BOOT.cnode, (root, ROOT_N));
         // 루트 TCB도 슬롯을 담는 오브젝트
         w.containers.insert(BOOT.tcb, (node(TCB_N), TCB_N));
         for i in 1..ROOT_N {
-            if let Some(e) = get(root, i) {
-                w.objs.insert(ident(&e.cap));
+            match get(root, i) {
+                Some(Entry { cap: Cap::Untyped { base, size, .. }, .. }) => {
+                    *w.uts.entry((base, size)).or_default() += 1;
+                }
+                Some(e) => {
+                    w.objs.insert(ident(&e.cap));
+                }
+                None => {}
             }
         }
         w
@@ -1373,11 +1992,69 @@ impl World {
         let empty = |e: Option<Entry>| e.is_none();
         let untyped = |e: Option<Entry>| matches!(e, Some(Entry { cap: Cap::Untyped { .. }, .. }));
         match rng.below(100) {
-            0..=39 => {
+            0..=7 => {
                 let (a, b) = (self.pick(rng, untyped), self.pick(rng, empty));
                 if a.is_null() || b.is_null() {
                     return;
                 }
+                let g = self.granule;
+                let (ea, eb) = unsafe { (read(a).unwrap(), read(b).unwrap()) };
+                // 장부만으로 남은 그래뉼 수를 셈(자손이 없으면 처음부터)
+                let left = match ea {
+                    Some(Entry { cap: Cap::Untyped { base, size, used }, .. }) => {
+                        let used = if unsafe { has_descendants(a) } { used } else { 0 };
+                        (base + size).saturating_sub((base + used).next_multiple_of(g)) / g
+                    }
+                    _ => 0,
+                };
+                let n = match rng.below(10) {
+                    0 => 0,
+                    1 | 2 => left,
+                    3 => left + 1 + rng.below(3),
+                    4 => u64::MAX / g + 1,
+                    _ => 1 + rng.below(3),
+                };
+                let expect = match ea {
+                    Some(Entry { cap: Cap::Untyped { .. }, .. }) => {
+                        if eb.is_some() {
+                            Err(CapError::Occupied)
+                        } else if n == 0 {
+                            Err(CapError::BadSize)
+                        } else if n > left {
+                            Err(CapError::Exhausted)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                    _ => Err(CapError::NotUntyped),
+                };
+                let state = |s: *mut Slot| unsafe { ((*s).w, (*s).prev, (*s).next, (*s).depth, (*s).aux) };
+                let (before, level) = ((state(a), state(b)), unsafe { (*a).depth });
+                let res = unsafe { split(a, b, n, g) };
+                assert_eq!(res, expect, "split of {n} granules with {left} left");
+                if res.is_err() {
+                    assert_eq!((state(a), state(b)), before, "a refused split changes nothing");
+                    return;
+                }
+                let child = unsafe { read(b) }.unwrap().expect("the child exists");
+                let Cap::Untyped { base, size, used } = child.cap else {
+                    panic!("a split made {:?}", child.cap)
+                };
+                assert!(child.original && !child.bound);
+                assert_eq!((size, used, base % g), (n * g, 0, 0));
+                assert_eq!(unsafe { ((*b).prev, (*b).depth) }, (a as u64, level + 1));
+                *self.uts.entry((base, size)).or_default() += 1;
+                self.splits += 1;
+                if level >= 1 {
+                    self.nested += 1;
+                }
+            }
+            8..=39 => {
+                let (a, b) = (self.pick(rng, untyped), self.pick(rng, empty));
+                if a.is_null() || b.is_null() {
+                    return;
+                }
+                let from_child = unsafe { (*a).depth } >= 1;
                 let kind = [
                     ObjKind::Frame,
                     ObjKind::PageTable,
@@ -1399,9 +2076,14 @@ impl World {
                 };
                 if res.is_ok() {
                     let pa = at.unwrap();
-                    self.objs.insert((2, pa));
-                    if !self.ever.insert(pa) {
+                    assert!(self.objs.insert((2, pa)));
+                    let again = !self.ever.insert(pa);
+                    if again {
                         self.reused += 1;
+                    }
+                    if from_child {
+                        self.child_objs += 1;
+                        self.child_reused += again as u64;
                     }
                     match kind {
                         ObjKind::CNode => {
@@ -1533,7 +2215,12 @@ impl World {
             };
             filled += 1;
             assert_eq!(e.bound, n == TCB_N, "bound caps live exactly in TCB slots");
-            assert!(self.objs.contains(&ident(&e.cap)), "cap to a dead object: {:?}", e.cap);
+            match e.cap {
+                Cap::Untyped { base, size, .. } => {
+                    assert!(self.uts.contains_key(&(base, size)), "an untyped that was removed: {:?}", e.cap)
+                }
+                _ => assert!(self.objs.contains(&ident(&e.cap)), "cap to a dead object: {:?}", e.cap),
+            }
             let (p, nx, d) = unsafe { ((*s).prev, (*s).next, (*s).depth) };
             if p == 0 {
                 assert_eq!(d, 0);
@@ -1553,8 +2240,10 @@ impl World {
         // 각 리스트를 머리부터 걸으며 전위 순서와 부모-자식 규칙을 확인
         let mut visited = 0usize;
         let mut originals: BTreeMap<(u8, u64), u32> = BTreeMap::new();
+        let mut untypeds: BTreeMap<(u64, u64), u32> = BTreeMap::new();
         for head in heads {
-            let mut stack: Vec<(u64, Entry)> = Vec::new();
+            // 깊이, 케이퍼빌리티, 그리고 untyped일 때 그 자식들이 차지한 구간
+            let mut stack: Vec<(u64, Entry, Vec<(u64, u64)>)> = Vec::new();
             let mut s = head;
             while !s.is_null() {
                 visited += 1;
@@ -1564,15 +2253,31 @@ impl World {
                 while stack.last().is_some_and(|t| t.0 >= d) {
                     stack.pop();
                 }
-                if let Some((pd, parent)) = stack.last() {
+                if let Some((pd, parent, taken)) = stack.last_mut() {
                     assert_eq!(*pd + 1, d, "a child sits exactly one level below its parent");
                     match parent.cap {
                         Cap::Untyped { base, used, .. } => {
                             assert!(e.original, "an untyped's children are originals");
-                            let (class, pa) = ident(&e.cap);
-                            assert_eq!(class, 2);
-                            assert_eq!(pa % self.granule, 0);
-                            assert!(pa >= base && pa + self.granule <= base + used, "object outside the consumed part");
+                            let g = self.granule;
+                            let (lo, hi) = match e.cap {
+                                // 자식 untyped: 온전한 그래뉼로만 이루어짐
+                                Cap::Untyped { base: cb, size: cs, .. } => {
+                                    assert!(cs >= g && cb % g == 0 && cs % g == 0, "a child untyped of partial granules");
+                                    (cb, cb + cs)
+                                }
+                                _ => {
+                                    let (class, pa) = ident(&e.cap);
+                                    assert_eq!(class, 2);
+                                    assert_eq!(pa % g, 0);
+                                    (pa, pa + g)
+                                }
+                            };
+                            assert!(lo >= base && hi <= base + used, "a child outside the consumed part");
+                            // 한 untyped의 자식들은 서로 겹치지 않음
+                            for &(a, b) in taken.iter() {
+                                assert!(hi <= a || lo >= b, "children of one untyped overlap");
+                            }
+                            taken.push((lo, hi));
                         }
                         _ => {
                             assert!(!e.original, "a copy is never an original");
@@ -1593,10 +2298,15 @@ impl World {
                 } else {
                     assert_eq!(d, 0);
                 }
-                if e.original {
-                    *originals.entry(ident(&e.cap)).or_default() += 1;
+                match e.cap {
+                    Cap::Untyped { base, size, .. } => {
+                        assert!(e.original, "an untyped is never a copy");
+                        *untypeds.entry((base, size)).or_default() += 1;
+                    }
+                    _ if e.original => *originals.entry(ident(&e.cap)).or_default() += 1,
+                    _ => {}
                 }
-                stack.push((d, e));
+                stack.push((d, e, Vec::new()));
                 s = unsafe { (*s).next } as *mut Slot;
             }
         }
@@ -1607,6 +2317,8 @@ impl World {
             assert_eq!(originals.get(o), Some(&1), "object {o:x?} must have exactly one original");
         }
         assert_eq!(originals.len(), self.objs.len());
+        // untyped는 장부에 적힌 수만큼만 있음
+        assert_eq!(untypeds, self.uts);
         // 슬롯을 담는 오브젝트는 살아 있는 동안에만 배열을 가짐
         for pa in self.containers.keys() {
             assert!(self.objs.contains(&(2, *pa)));
@@ -1620,6 +2332,7 @@ fn random_operation_sequences_keep_every_invariant() {
     let mut finalized = 0;
     let mut torn = 0;
     let mut reused = 0;
+    let (mut splits, mut nested, mut child_objs, mut child_reused) = (0, 0, 0, 0);
     for round in 0..160 {
         let granule = if round % 2 == 0 { 4096 } else { 16384 };
         let mut w = World::new(granule, &mut rng);
@@ -1631,16 +2344,27 @@ fn random_operation_sequences_keep_every_invariant() {
         finalized += w.finalized;
         torn += w.torn.len();
         reused += w.reused;
+        splits += w.splits;
+        nested += w.nested;
+        child_objs += w.child_objs;
+        child_reused += w.child_reused;
     }
     // 연산열이 실제로 종료 경로를 충분히 밟았는지 확인
     assert!(finalized > 1_500, "only {finalized} objects were finalized");
     assert!(torn > 20, "only {torn} TCBs lost a bound cap");
     assert!(reused > 100, "only {reused} retypes reused reclaimed memory");
+    // 분할도 마찬가지: 자식을 만들고, 자식을 다시 자르고, 자식에서 오브젝트를
+    // 만들고, 비워진 자식의 자리를 다시 썼어야 함
+    assert!(splits > 120, "only {splits} splits succeeded");
+    assert!(nested > 20, "only {nested} splits cut a child again");
+    assert!(child_objs > 150, "only {child_objs} objects came from a child untyped");
+    assert!(child_reused > 50, "only {child_reused} retypes reused a child's memory");
 }
 
 #[test]
 fn revoking_every_untyped_empties_the_world() {
     let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+    let mut splits = 0;
     for _ in 0..60 {
         let mut w = World::new(4096, &mut rng);
         for _ in 0..200 {
@@ -1671,7 +2395,20 @@ fn revoking_every_untyped_empties_the_world() {
             // untyped가 삭제돼 버린 경우 그 밑의 오브젝트도 이미 종료됐어야 함
             assert!(o.0 != 2 || boot.contains(o), "object {o:x?} survived the revocation of every untyped");
         }
+        // 잘라낸 자식 untyped도 남지 않음. 남은 untyped는 부팅 때 받은 것뿐이고
+        // 전부 비어 있음
+        for &(b, n) in w.containers.values() {
+            for i in 1..n {
+                let s = unsafe { b.add(i) };
+                if let Some(Entry { cap: Cap::Untyped { .. }, .. }) = unsafe { read(s) }.unwrap() {
+                    assert_eq!(unsafe { (*s).depth }, 0, "a child untyped survived the revocation of every untyped");
+                    assert!(!unsafe { has_descendants(s) });
+                }
+            }
+        }
+        splits += w.splits;
     }
+    assert!(splits > 50, "only {splits} splits happened before the revocations");
 }
 
 // 자기 참조, 순환, 깊은 중첩: 케이퍼빌리티가 자기를 담은 컨테이너나 자기가
@@ -1682,28 +2419,20 @@ impl World {
         let root = node(ROOT_N);
         let memory = [r(0x4000_0000, granule * frames), r(0x5000_0000, granule * 4)];
         unsafe { bootstrap(&cref(root, ROOT_N), &BOOT, &memory, &[]) }.unwrap();
-        let mut w = World {
-            granule,
-            containers: BTreeMap::new(),
-            graveyard: Vec::new(),
-            objs: BTreeSet::new(),
-            torn: BTreeSet::new(),
-            finalized: 0,
-            ever: BTreeSet::new(),
-            reused: 0,
-        };
-        w.containers.insert(BOOT.cnode, (root, ROOT_N));
-        w.containers.insert(BOOT.tcb, (node(TCB_N), TCB_N));
-        for i in 1..ROOT_N {
-            if let Some(e) = get(root, i) {
-                w.objs.insert(ident(&e.cap));
-            }
-        }
-        w
+        World::adopt(granule, root)
     }
 
     fn root(&self) -> *mut Slot {
         self.containers[&BOOT.cnode].0
+    }
+
+    /// `step`과 같은 장부로 split하는 함수입니다.
+    fn cut(&mut self, ut: *mut Slot, dest: *mut Slot, granules: u64) {
+        unsafe { split(ut, dest, granules, self.granule) }.unwrap();
+        let Some(Entry { cap: Cap::Untyped { base, size, .. }, .. }) = unsafe { read(dest) }.unwrap() else {
+            panic!("a split made no untyped")
+        };
+        *self.uts.entry((base, size)).or_default() += 1;
     }
 
     /// `step`과 같은 장부로 retype하는 함수입니다. 새 오브젝트의 주소와, 컨테이너면
@@ -1856,7 +2585,7 @@ fn an_untyped_parked_inside_a_cnode_carved_from_it() {
             revoke(c.add(7), &mut w).unwrap();
             w.check();
             assert!(!w.objs.contains(&(2, c_pa)) && !w.objs.contains(&(2, f_pa)));
-            assert!(!w.objs.contains(&(0, 0x4000_0000)), "the untyped cap was destroyed with its holder");
+            assert!(!w.uts.contains_key(&(0x4000_0000, 16 * g)), "the untyped cap was destroyed with its holder");
         }
         // 삭제로도 같고, CNode의 원본까지 자기 안에 있어도 같음
         let mut w = World::with(g, 16);
@@ -1955,6 +2684,7 @@ fn cnodes_nested_through_cnodes_with_tcbs_bound_across_levels() {
 fn random_sequences_with_self_reference_keep_every_invariant() {
     let mut finalized = 0;
     let mut selfs = 0;
+    let (mut splits, mut nested, mut child_objs, mut child_reused) = (0, 0, 0, 0);
     for seed in [0x9E37_79B9_7F4A_7C15u64, 0xD1B5_4A32_D192_ED03, 0x1234_5678_9ABC_DEF1, 0x0F0F_1E1E_2D2D_3C3C] {
         let mut rng = Rng(seed);
         for round in 0..250 {
@@ -2001,9 +2731,17 @@ fn random_sequences_with_self_reference_keep_every_invariant() {
                 w.check();
             }
             finalized += w.finalized;
+            splits += w.splits;
+            nested += w.nested;
+            child_objs += w.child_objs;
+            child_reused += w.child_reused;
         }
     }
     assert!(finalized > 5_000, "only {finalized} finalized");
+    assert!(splits > 600, "only {splits} splits succeeded");
+    assert!(nested > 90, "only {nested} splits cut a child again");
+    assert!(child_objs > 700, "only {child_objs} objects came from a child untyped");
+    assert!(child_reused > 150, "only {child_reused} retypes reused a child's memory");
     assert!(selfs > 300, "only {selfs} self-parking moves happened");
 }
 

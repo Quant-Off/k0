@@ -32,6 +32,7 @@ fn syscall_numbers_are_unique_and_dense() {
         syscall::CONSOLE_READ,
         syscall::PART_SET_TABLE,
         syscall::PART_SET_DOMAIN,
+        syscall::UNTYPED_SPLIT,
     ];
     assert_unique(&nrs.map(i128::from));
     for (i, nr) in nrs.iter().enumerate() {
@@ -68,6 +69,7 @@ fn error_codes_are_unique_and_negative() {
         err::NO_DEVICE,
         err::BAD_TABLE,
         err::BAD_DOMAIN,
+        err::BAD_SIZE,
     ];
     assert_unique(&errs.map(i128::from));
     for e in errs {

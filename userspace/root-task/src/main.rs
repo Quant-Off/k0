@@ -8,6 +8,8 @@
 //! - 재분류(RETYPE)와 매핑(MAP / UNMAP)
 //! - 케이퍼빌리티 복사·이동·삭제·회수(CAP_COPY / CAP_MOVE / CAP_DELETE /
 //!   CAP_REVOKE), 권한 축소와 배지, 회수한 untyped 메모리의 재사용
+//! - untyped 분할(UNTYPED_SPLIT): 잘라 받은 만큼만 쓸 수 있는 태스크, 슬랩을
+//!   회수해 같은 자리에 태스크를 다시 만드는 순서
 //! - 태스크 생성(TCB_CONFIGURE / TCB_RESUME)과 스케줄러(양보, 종료, 타이머
 //!   선점)
 //! - 동기 랑데부 IPC(SEND / RECV / CALL / REPLY_RECV)
@@ -266,6 +268,12 @@ fn retype(ut: u64, kind: u64) -> i64 {
         0 => s as i64,
         e => e,
     }
+}
+
+/// untyped에서 그래뉼 `granules`개짜리 자식 untyped를 잘라 `dest`에 넣는
+/// 함수입니다.
+fn untyped_split(ut: u64, dest: u64, granules: u64) -> i64 {
+    sys(syscall::UNTYPED_SPLIT, [ut, granules, dest, 0, 0, 0]) as i64
 }
 
 fn map_into(cap: i64, va: u64, p: u64, aspace: i64) -> i64 {
@@ -1741,17 +1749,19 @@ impl Iso {
         false
     }
 
-    /// 격리된 태스크를 만들어 실행 대기 상태로 만드는 함수입니다.
+    /// 격리된 태스크를 만들어 구성까지만 해 두는 함수입니다.
     ///
     /// 새 CNode를 만들어 `caps`의 (원본 슬롯, 권한 마스크, 배지)를 1번 슬롯부터
-    /// 차례로 복사해 넣고, 주소 공간에 스택 한 장을 매핑한 뒤 TCB를 구성해
-    /// 재개합니다. 태스크가 쥐는 권한은 그 CNode에 든 것이 전부입니다.
+    /// 차례로 복사해 넣고, 주소 공간에 스택 한 장을 매핑한 뒤 TCB를 구성합니다.
+    /// 재개는 하지 않으므로, 태스크가 돌기 전에 그 CNode에 더 넣어 줄 것이
+    /// 있을 때 씁니다. 태스크가 쥐는 권한은 그 CNode에 든 것이 전부입니다.
+    /// 스택, CNode, TCB 순으로 그래뉼 셋을 씁니다.
     ///
     /// # Arguments
     /// `entry` - 진입점
     /// `arg` - 태스크가 x0으로 받을 값
     /// `caps` - CNode에 넣어 줄 케이퍼빌리티들
-    fn spawn(&self, entry: u64, arg: u64, caps: &[(i64, u64, u64)]) -> Confined {
+    fn build(&self, entry: u64, arg: u64, caps: &[(i64, u64, u64)]) -> Confined {
         let index = NEXT_STACK.fetch_add(1, Ordering::Relaxed);
         check("iso stack budget", index < ISO_STACKS);
         let stack_va = ISO_STACK_VA + index * ISO_STACK_STEP;
@@ -1771,8 +1781,19 @@ impl Iso {
             "iso configure",
             tcb_configure(tcb, entry, stack_va + self.fs, self.aspace, cnode, arg) == 0,
         );
-        check("iso resume", tcb_resume(tcb) == 0);
         Confined { tcb, cnode }
+    }
+
+    /// 격리된 태스크를 만들어 실행 대기 상태로 만드는 함수입니다.
+    ///
+    /// # Arguments
+    /// `entry` - 진입점
+    /// `arg` - 태스크가 x0으로 받을 값
+    /// `caps` - CNode에 넣어 줄 케이퍼빌리티들
+    fn spawn(&self, entry: u64, arg: u64, caps: &[(i64, u64, u64)]) -> Confined {
+        let t = self.build(entry, arg, caps);
+        check("iso resume", tcb_resume(t.tcb) == 0);
+        t
     }
 }
 
@@ -1942,6 +1963,7 @@ fn test_isolation(b: &Boot) {
         pulse_view,
     };
     test_timeouts(&timed_iso, q);
+    test_split(&timed_iso, q, b);
 
     // CNode 회수: 태스크에 묶인 케이퍼빌리티 공간이 사라지면 그 태스크는
     // 종료됨. 송신이 거부될 뿐 계속 실행된다면 pulse가 계속 바뀜
@@ -2047,6 +2069,187 @@ fn test_isolation(b: &Boot) {
     let g = retype(b.ut_main, obj::FRAME);
     check("other untyped still works", g > 0 && map(g, root_view, perm::RW) == 0);
     put_str("root: revocation tests pass\n");
+}
+
+/// 분할 검증이 쓰는 크기(그래뉼 수)입니다. 슬랩에서 주소 공간과 테이블 셋,
+/// 스택, CNode, TCB가 나가고(뼈대), 예산은 태스크에게 넘어갑니다.
+const SLAB_GRANULES: u64 = 24;
+const SKELETON_GRANULES: u64 = 7;
+const BUDGET_GRANULES: u64 = 8;
+/// 예산만 받은 태스크가 통과해야 하는 검사의 비트맵
+const CAPPED_ALL: u64 = (1 << 13) - 1;
+
+/// 잘라 받은 untyped 하나만 쥔 태스크의 진입점입니다.
+///
+/// 1번 슬롯은 보고용 엔드포인트(송신만), 2번 슬롯은 그래뉼 여덟 개짜리
+/// untyped입니다. 받은 만큼만 오브젝트가 나오는지, 자기 것을 회수하고 다시
+/// 자를 수 있는지를 스스로 확인해 비트맵으로 보고합니다. static은 쓰지
+/// 않습니다. 보고한 뒤에는 응답을 기다리는 채로 있다가 루트가 슬랩을 회수할
+/// 때 종료됩니다.
+extern "C" fn capped_entry(_arg: u64) -> ! {
+    let (ep, ut) = (1, 2);
+    let mut ok = 0u64;
+    let mut bit = 1u64;
+    let mut note = |pass: bool| {
+        if pass {
+            ok |= bit;
+        }
+        bit <<= 1;
+    };
+    // 받은 그래뉼 수만큼만 오브젝트가 나옴
+    let mut made = 0;
+    while made < 32 && retype_at(ut, obj::FRAME, 3 + made) == 0 {
+        made += 1;
+    }
+    note(made == BUDGET_GRANULES);
+    note(retype_at(ut, obj::FRAME, 3 + made) == err::EXHAUSTED);
+    note(untyped_split(ut, 3 + made, 1) == err::EXHAUSTED);
+    // 자기 것을 회수하면 자기에게 돌아옴
+    note(cap_revoke(ut as i64) == 0);
+    note(cap_delete(3) == err::BAD_SLOT);
+    note(untyped_split(ut, 3, 0) == err::BAD_SIZE);
+    note(untyped_split(ut, 3, BUDGET_GRANULES + 1) == err::EXHAUSTED);
+    // 전부를 자식에게 주면 자기에게는 남는 것이 없음
+    note(untyped_split(ut, 3, BUDGET_GRANULES) == 0);
+    note(untyped_split(ut, 4, 1) == err::EXHAUSTED);
+    // 자식을 다시 잘라도 나오는 오브젝트의 합은 그대로임
+    note(untyped_split(3, 4, 1) == 0);
+    note(retype_at(4, obj::TCB, 5) == 0);
+    note(retype_at(4, obj::TCB, 6) == err::EXHAUSTED);
+    let mut more = 0;
+    while more < 32 && retype_at(3, obj::ENDPOINT, 6 + more) == 0 {
+        more += 1;
+    }
+    note(more == BUDGET_GRANULES - 1);
+    call(ep, 0, [ok, made, more, 0]);
+    loop {
+        yield_now();
+    }
+}
+
+/// untyped 분할을 검증하는 함수입니다.
+///
+/// 가장 큰 untyped에서 슬랩을 자르고, 슬랩 안에 태스크의 뼈대(주소 공간, 스택,
+/// CNode, TCB)를 만든 뒤 슬랩의 일부를 예산으로 다시 잘라 그 태스크에게
+/// 넘깁니다. 태스크는 예산만큼만 쓸 수 있어야 하고, 그동안 슬랩의 나머지는
+/// 그대로여야 합니다. 슬랩을 회수하면 태스크와 예산이 한 번에 사라지고 같은
+/// 자리에 같은 것을 다시 만들 수 있어야 하므로 이 순서를 두 번 돕니다.
+///
+/// 스택 자리 번호와 슬롯 할당 위치는 들어올 때의 값으로 되돌려 놓습니다. 이
+/// 뒤의 검증들이 남은 스택 자리를 전부 씁니다.
+///
+/// # Arguments
+/// `iso` - 태스크가 쓸 프레임 크기와 pulse 자리를 가진 환경
+/// `q` - 태스크가 보고에 쓰는 엔드포인트
+fn test_split(iso: &Iso, q: i64, b: &Boot) {
+    let first = NEXT_SLOT.load(Ordering::Relaxed);
+    let stacks = NEXT_STACK.load(Ordering::Relaxed);
+    let (main, fs) = (b.ut_main, iso.fs);
+    let va = TEST_VA + 47 * fs;
+    let slab = alloc_slot();
+    let tmp = alloc_slot();
+
+    // 거부 경로. 그래뉼 수 0은 슬롯보다 먼저 걸림
+    check("split zero before slots", untyped_split(0, 0, 0) == err::BAD_SIZE);
+    check("split zero", untyped_split(main, slab, 0) == err::BAD_SIZE);
+    check("split null source", untyped_split(0, slab, 1) == err::BAD_SLOT);
+    check("split far source", untyped_split(u64::MAX, slab, 1) == err::BAD_SLOT);
+    check("split wrong kind", untyped_split(slot::CONSOLE, slab, 1) == err::NOT_UNTYPED);
+    check("split empty source", untyped_split(slab, tmp, 1) == err::NOT_UNTYPED);
+    check("split huge", untyped_split(main, slab, u64::MAX) == err::EXHAUSTED);
+    check("split wide", untyped_split(main, slab, 1 << 52) == err::EXHAUSTED);
+    check("split occupied", untyped_split(main, slot::CONSOLE, 1) == err::OCCUPIED);
+    check("split onto itself", untyped_split(main, main, 1) == err::OCCUPIED);
+    check("split null dest", untyped_split(main, 0, 1) == err::BAD_SLOT);
+    check("split far dest", untyped_split(main, u64::MAX, 1) == err::BAD_SLOT);
+    check("split refusals left no cap", cap_delete(slab as i64) == err::BAD_SLOT);
+
+    check("split slab", untyped_split(main, slab, SLAB_GRANULES) == 0);
+    // 자식 untyped는 복사할 수도 매핑할 수도 없음
+    check(
+        "split no copy",
+        cap_copy(slab as i64, slot::CNODE as i64, tmp, rights::ALL, 0) == err::BAD_CAP,
+    );
+    check("split no map", map(slab as i64, va, perm::RW) == err::BAD_CAP);
+
+    let base = NEXT_SLOT.load(Ordering::Relaxed);
+    let words = (fs / 8) as usize;
+    for round in 0..2u64 {
+        // 뼈대: 주소 공간과 테이블 셋, 스택, CNode, TCB가 슬랩의 앞쪽 일곱
+        let (aspace, _) = make_aspace(slab, b);
+        let capped = Iso {
+            ut: slab,
+            fs,
+            aspace,
+            pulse_view: iso.pulse_view,
+        };
+        let t = capped.build(capped_entry as usize as u64, 0, &[(q, rights::W, 0)]);
+        // 예산: 슬랩에서 다시 잘라 태스크의 CNode로 옮김. 옮긴 뒤로 루트는 그
+        // 케이퍼빌리티를 가리킬 수 없고, 되찾는 길은 슬랩의 회수뿐임
+        check("split budget", untyped_split(slab, tmp, BUDGET_GRANULES) == 0);
+        check("split hand over", cap_move(tmp as i64, t.cnode, 2) == 0);
+        check("split budget left root", untyped_split(tmp, tmp, 1) == err::NOT_UNTYPED);
+        check("split start", tcb_resume(t.tcb) == 0);
+        let r = recv(q, ipc::timeout(4));
+        check("split report", r.status == 0 && r.mr[0] == CAPPED_ALL);
+        check(
+            "split count",
+            r.mr[1] == BUDGET_GRANULES && r.mr[2] == BUDGET_GRANULES - 1,
+        );
+
+        // 태스크가 예산을 다 써도 슬랩의 나머지는 그대로 남아 있음
+        let mut last = 0;
+        for _ in 0..(SLAB_GRANULES - SKELETON_GRANULES - BUDGET_GRANULES) {
+            last = retype(slab, obj::FRAME);
+            check("split parent rest", last > 0);
+        }
+        check("split parent exact", retype_at(slab, obj::FRAME, tmp) == err::EXHAUSTED);
+        check("split parent full", untyped_split(slab, tmp, 1) == err::EXHAUSTED);
+        check("split dirty map", map(last, va, perm::RW) == 0);
+        // SAFETY: 방금 RW로 매핑된 전용 프레임이고 쓰는 자리는 그 안임
+        unsafe {
+            (va as *mut u64).write_volatile(0x5B17_0000 + round);
+            (va as *mut u64).add(words - 1).write_volatile(!round);
+        }
+
+        // 재시작: 슬랩을 회수하면 태스크, 그 CNode, 주소 공간, 예산과 예산으로
+        // 만든 것이 한 번에 사라짐. 이미지 프레임의 사본은 슬랩 밖에 있으므로
+        // 따로 지움(매핑 기록이 낡은 채로 남아 있음)
+        check("split restart", cap_revoke(slab as i64) == 0);
+        check("split took tcb", tcb_resume(t.tcb) == err::BAD_SLOT);
+        check("split took cnode", cap_delete(t.cnode) == err::BAD_SLOT);
+        check("split took aspace", cap_delete(aspace) == err::BAD_SLOT);
+        check("split took frame", unmap(last) == err::BAD_SLOT);
+        release_slots(base);
+        NEXT_STACK.store(stacks, Ordering::Relaxed);
+
+        // 재사용: 슬랩은 처음부터 다시, 정확히 제 그래뉼 수만큼 나오고 전부
+        // 지워져 있음. 회수 직후에도 내용이 남아 있던 자리(마지막 단계 테이블,
+        // 태스크의 스택, TCB, 루트가 쓴 프레임)를 골라 그래뉼 전체를 읽음.
+        // 프레임을 전부 쥔 채로 만들어야 그래뉼마다 한 번씩 나옴
+        for i in 0..SLAB_GRANULES {
+            let f = retype(slab, obj::FRAME);
+            check("split reuse", f > 0);
+            if [3, 4, 6, SLAB_GRANULES - 1].contains(&i) {
+                check("split reuse map", map(f, va, perm::RO) == 0);
+                // SAFETY: 방금 이 VA에 프레임 하나를 읽기 전용으로 매핑했음
+                let clean = (0..words).all(|w| unsafe { (va as *const u64).add(w).read_volatile() } == 0);
+                check("split reuse zeroed", clean);
+                check("split reuse unmap", unmap(f) == 0);
+            }
+        }
+        check("split reuse exact", retype_at(slab, obj::FRAME, tmp) == err::EXHAUSTED);
+        check("split clear", cap_revoke(slab as i64) == 0);
+        release_slots(base);
+    }
+
+    // 자식을 삭제해도 부모는 그 뒤에서 계속 잘라냄
+    check("split drop slab", cap_delete(slab as i64) == 0);
+    let g = retype(main, obj::FRAME);
+    check("split parent alive", g > 0);
+    release_slots(first);
+    check("split left the stacks", NEXT_STACK.load(Ordering::Relaxed) == stacks);
+    put_str("root: untyped split tests pass\n");
 }
 
 /// 태스크가 놓일 수 있는 상태마다 그 태스크를 삭제해 보는 함수입니다.
