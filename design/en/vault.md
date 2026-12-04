@@ -6,7 +6,7 @@ English | [한국어](../kr/vault_KR.md)
 
 </div>
 
-This note describes the first service on top of K0's isolation core. A **vault** task holds one Ed25519 key. Client tasks get signatures and the public key over IPC, and they never get the key. The code is in `userspace/k0-vault` (the crate), `userspace/root-task/src/oracle.rs` (wiring and self-test), `userspace/root-task/src/service.rs` (the service that starts after the self-tests) and `crates/k0-boot` (the boot seed). In an image built with `terminal`, the operator of the vault is the serial terminal (see "The service vault and the operator").
+This note describes the first service on top of K0's isolation core. A **vault** task holds one Ed25519 key. Client tasks get signatures and the public key over IPC, and they never get the key. The code is in `userspace/k0-vault` (the crate), `userspace/root-task/src/oracle.rs` (wiring and self-test), `userspace/root-task/src/service.rs` (the service that starts after the self-tests, and its supervision) and `crates/k0-boot` (the boot seed). In an image built with `terminal`, the operator of the vault is the serial terminal (see "The service vault and the operator").
 
 > [!NOTE]
 > The vault is optional and off by default. The default image has no vault and no crypto code.
@@ -75,7 +75,7 @@ The state machine is `Vault::handle` in `userspace/k0-vault/src/server.rs`. The 
 | `fresh` | no seed and no key |
 | `seeded` | `INIT` delivered a seed that passed the entropy rule, and the vault holds it |
 | `ready` | `KEYGEN` made the key and wiped the seed |
-| `zeroized` | `ZEROIZE` wiped the key and the seed. Only a reboot makes a new key |
+| `zeroized` | `ZEROIZE` wiped the key and the seed, or the vault was started again after it ended (see [When the vault ends](#when-the-vault-ends)). Only a reboot makes a new key |
 | `failed` | a self-test or the pairwise test failed. Every way into this state wipes the seed and the key |
 
 There is one key per boot. A second `KEYGEN` is refused with `KEY_EXISTS` (`key-exists` on the terminal).
@@ -119,14 +119,38 @@ The seed is delivered in the root task's entry registers `x0` to `x3`. `x4` hold
 
 ## The service vault and the operator
 
-The real boot seed is used exactly once. In an image built with `terminal` and `vault`, the root task first runs all self-tests. Then it starts a new vault, the **service vault**, and hands it the boot seed with `INIT`. It prints `root: vault seeded`, or `root: vault has no seed (boot seed has no entropy)`, or `root: vault has no seed (no algorithm in this image)`. In every other image the root task wipes the seed at entry.
+The real boot seed is used exactly once. In an image built with `terminal` and `vault`, the root task first runs all self-tests. It then tries the restart path on a vault that never gets a seed (`root: vault restart test pass`, see [terminal.md](terminal.md#the-restart-path-at-boot)). After that it starts a new vault, the **service vault**, and hands it the boot seed with `INIT`. It prints `root: vault seeded`, or `root: vault has no seed (boot seed has no entropy)`, or `root: vault has no seed (no algorithm in this image)`. After the hand-over the root task wipes its own copy of the seed and the request frame it used. In every other image the root task wipes the seed at entry.
 
-The root task then runs two hostile tasks that are wired exactly like the terminal. They must be refused and end in a fault. After that it drops its own admin capability, starts the terminal and blocks for ever. The terminal can ask the service vault for `STATUS`, `PUBLIC_KEY`, `KEYGEN` and `ZEROIZE` through the operator badge, and for nothing else. The commands, the screen and the limits of the terminal are described in [USAGE.md](../../USAGE.md).
+The root task then runs two hostile tasks that are wired exactly like the terminal. They must be refused and end in a fault. After that it checks that the service vault is still in the same state, drops its own admin capability and starts the terminal. From then on it supervises both services (see [terminal.md](terminal.md#supervision)). The terminal can ask the service vault for `STATUS`, `PUBLIC_KEY`, `KEYGEN` and `ZEROIZE` through the operator badge, and for nothing else. The commands, the screen and the limits of the terminal are described in [USAGE.md](../../USAGE.md).
 
 > [!WARNING]
 > The serial line has no authentication. Whoever holds the line is the operator and can run exactly the four operator operations, including erasing the key. The operator cannot get a signature and cannot change the policy.
 
 The self-test vault is a different vault. It makes its key from the public RFC 8032 test seed, with the real seed info, so the entropy rule is still exercised, and the real seed never reaches it.
+
+### When the vault ends
+
+The root task asks the kernel at every second tick whether the service vault is still alive (see [terminal.md](terminal.md#supervision)). When the vault task has ended, whatever the reason, the root task erases the vault's memory before it does anything else with that memory:
+
+1. It revokes the vault's slab. The slab is a child untyped of 16 granules in the root task's CNode, and the address space, the stack, the CNode and the TCB of the vault all came from it. The revoke removes all of them.
+2. It retypes all 16 granules of the slab as frames and holds all of them. `CAP_REVOKE` does not zero memory, and `RETYPE` zeroes each granule it hands out. A 17th `RETYPE` must return `EXHAUSTED`, which shows that the 16 frames cover the whole slab.
+3. It revokes the slab again, so the frames are gone and the slab is empty.
+4. It zeroes the operator response frame. That frame is outside the slab and can still hold the last public key.
+
+The same steps run when the root task stops a vault that is still up, because the terminal is down for good. Steps 1 to 3 also run, as an attempt, right before the root task exits on a failed check after the service vault got its seed. The root task then prints `root: vault erased before exit` or `root: vault not erased`.
+
+If the restart budget of three allows it, the root task builds a vault again in the same slab and the same slots, after a wait. That vault is made by `Vault::retired` in `userspace/k0-vault/src/server.rs`:
+
+- **State**: it runs the self-test like every vault and then starts in the state `zeroized`, not `fresh`. If the self-test fails it is `failed`.
+- **No seed**: it refuses `INIT`, also from the admin, with `DENIED`. A `fresh` vault would look like a vault that can still take a seed.
+- **No key**: `KEYGEN`, `SIGN` and `PUBLIC_KEY` get the answer of an erased vault (`ZEROIZED`, or `UNSUPPORTED` in an image without an algorithm). `STATUS` and `ZEROIZE` still work.
+
+The root task has no seed to give a second time. It handed the boot seed to the first service vault once, wiped its own copy, and dropped its admin capability before the service started.
+
+> [!IMPORTANT]
+> After a vault restart there is no key until the machine is booted again. The log line is `root: vault started again without a key`, and on the terminal `vault status` shows `state=zeroized`.
+
+With `vault-ed25519`, `vault keygen ed25519` and `vault pubkey` then answer `err zeroized`. While no vault is running, between the end of one and the start of the next, a vault command on the terminal finds no receiver. If no vault takes the call within the terminal's timeout of 5 ticks, the command answers `err vault-timeout`.
 
 ## Features and the fixed image
 
@@ -151,12 +175,12 @@ $ cargo build -p k0-kernel --features console,vault-ed25519
 
 ## How it is tested
 
-**Host tests** (`tools/host-test.sh` runs `k0-vault` with and without the algorithm feature). The tests are in `userspace/k0-vault/src/tests.rs`: 20 with Ed25519 and 11 without. The test names are the following:
+**Host tests** (`tools/host-test.sh` runs `k0-vault` with and without the algorithm feature). The tests are in `userspace/k0-vault/src/tests.rs`: 22 with Ed25519 and 13 without. The test names are the following:
 
-- always: `badges_map_to_fixed_roles_and_frames`, `each_role_may_do_exactly_its_operations`, `no_frame_is_touched_for_a_request_that_cannot_have_a_body`, `a_request_that_claims_a_body_it_cannot_have_is_refused`, `the_status_word_packs_state_algorithm_and_what_is_built`, `a_call_without_a_known_badge_is_denied`, `malformed_requests_are_refused_whole`, `a_seed_without_real_entropy_makes_no_key`, `the_seed_is_taken_once_and_zeroize_is_final`, `fetch_clamps_the_length_and_publish_writes_header_and_body`, and `without_an_algorithm_the_vault_takes_no_seed_and_serves_nothing` (the last one without the algorithm only).
+- always: `badges_map_to_fixed_roles_and_frames`, `each_role_may_do_exactly_its_operations`, `no_frame_is_touched_for_a_request_that_cannot_have_a_body`, `a_request_that_claims_a_body_it_cannot_have_is_refused`, `the_status_word_packs_state_algorithm_and_what_is_built`, `a_call_without_a_known_badge_is_denied`, `malformed_requests_are_refused_whole`, `a_seed_without_real_entropy_makes_no_key`, `the_seed_is_taken_once_and_zeroize_is_final`, `fetch_clamps_the_length_and_publish_writes_header_and_body`, `a_vault_started_again_takes_no_seed_and_makes_no_key`, `a_fresh_vault_and_one_started_again_differ_only_in_the_state`, and `without_an_algorithm_the_vault_takes_no_seed_and_serves_nothing` (the last one without the algorithm only).
 - with Ed25519: `the_self_test_passes_and_is_reported`, `key_generation_follows_the_states`, `the_operator_gets_the_public_key_and_never_a_signature`, `a_vault_that_fails_holds_no_secret`, `signatures_verify_and_the_key_follows_the_seed`, `a_public_key_request_carries_no_body`, `unknown_algorithms_are_unsupported`, `nothing_is_served_after_zeroize`, `a_small_order_public_key_is_refused_even_with_a_matching_signature`, `a_failed_vault_refuses_everything_but_status`.
 
-With the other crates, the host suite has 415 tests on an ARM host and 327 on other hosts (without `k0-mm`).
+With the other crates, the host suite has 457 tests on an ARM host and 369 on other hosts (without `k0-mm`). The policy that decides when a vault is retired and started again is in `userspace/k0-sup` and has 20 host tests of its own (see [terminal.md](terminal.md#how-it-is-tested)).
 
 **Root task self-test** (`test_oracle` in `userspace/root-task/src/oracle.rs`, only in images built with `vault`). It checks the following:
 
@@ -173,6 +197,8 @@ With the other crates, the host suite has 415 tests on an ARM host and 327 on ot
 
 The marker is `root: oracle tests pass`. The client tasks run one after another in one client address space, because root CNode slots are scarce. The test shows isolation between the vault and a client, not between clients.
 
+**Restart test at boot** (only in images built with `terminal` and `vault`, marker `root: vault restart test pass`). Before the service vault exists, the root task builds a vault in the same seat, ends it, and lets one poll of the supervisor retire, erase and rebuild it. It then checks that the new vault reports `zeroized` and refuses `INIT`. The steps are in [terminal.md](terminal.md#the-restart-path-at-boot). This test does not read the erased memory back. That a slab which was revoked and retyped reads as zero is checked on another slab, by the split self-test of every image, which reads four of its 24 granules (`root: untyped split tests pass`, see [capabilities.md](capabilities.md#how-it-is-tested)).
+
 **Boot matrix rows**: `vault`, `vault-max` (RNDR), `vault-el2`, `vault-16k`, `vault-no-alg`, `hvf-vault`, and the static row `vault-symbols` (the default image has no vault or crypto code, and the vault image has no writable static from them). The matrix has 82 rows on a Mac with HVF and 71 in CI. The rows for the terminal are `term`, `term-max`, `term-el2`, `term-gicv2`, `term-16k`, `term-no-vault`, `term-no-alg`, `term-uefi`, `term-uefi-acpi` and `hvf-term`. `tools/term-test.py <image>` boots a terminal image with QEMU's serial port on pipes and runs a scripted session. Every image now also prints `k0: dtb seeds wiped <n>B` and `root: boot seed from rng-seed bytes ...`.
 
 ## Known gaps
@@ -182,7 +208,10 @@ The marker is `root: oracle tests pass`. The client tasks run one after another 
 
 - **One key**: there is no persistence, no key import or export, no DRBG and no post-quantum algorithm yet. A new key needs a reboot.
 - **No signing client in service mode**: the service vault's key is made and shown, but no other task uses it yet. Client signing is shown by the self-test.
-- **The terminal and the vault are not restarted**: if they die, they stay dead. The root task is trusted.
+- **A restarted vault has no key**: the supervisor starts a vault that ended again, at most three times per boot, but the new vault has no seed and no key and takes none. The key of the vault that ended is gone, and a new key needs a reboot.
+- **The erase is not read back in service**: the root task erases the slab of an ended vault by retyping all of it, and checks that 16 frames cover it. It does not map the frames and read them. What lies outside the slab is not covered by this erase: the root task zeroes the operator response frame separately, and copies of the seed that the firmware or the UEFI loader keep are not wiped (see the note in the boot seed section).
+- **No test ends the real vault**: no committed test makes the service vault end during service. The restart path runs at every boot on a vault without a seed, once and without waits, and the timed policy is tested on the host with a mock (see [terminal.md](terminal.md#known-gaps)).
+- **A vault that hangs is not noticed**: the supervisor sees only a task that ended, and it sees it up to two ticks late.
 - **Availability is not protected**: clients share one endpoint and must use timeouts on every call (see [ipc.md](ipc.md)). Behind one CPU-bound task, a caller and the vault need 4 ticks per round trip in the scheduler model, where they needed 2. The terminal's calls use a 5 tick timeout, and the fixed image has no CPU-bound task in service mode.
 - **The root task is trusted**: it builds the vault and could read it.
 - **No domain of its own**: the vault is not in a time partition domain of its own yet. The root task deletes the control capability of the time partitions at the end of its self-tests, so the vault, its clients and the terminal all run in the root domain, and what they learn about each other through the scheduler is not limited (see [scheduling.md](scheduling.md#time-partitions)).

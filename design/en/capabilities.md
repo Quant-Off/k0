@@ -11,6 +11,7 @@ This note describes K0's capability model as it exists on the current `main` bra
 - the slot format and per-task CNodes
 - how free memory becomes untyped capabilities at boot
 - how user space turns untyped memory into kernel objects with `RETYPE`
+- how user space cuts a smaller untyped capability out of a larger one with `UNTYPED_SPLIT`
 - the derivation list, and what copying, moving, deleting and revoking do
 
 The related code is in the files of the following table.
@@ -59,7 +60,7 @@ In the following table, each kind is listed with the time it is created and what
 
 | Kind | Created | Grants |
 | --- | --- | --- |
-| `Untyped` | at boot | a range of physical memory that can be retyped |
+| `Untyped` | at boot, and by `UNTYPED_SPLIT` from another untyped | a range of physical memory that can be retyped and split |
 | `Frame` | by `RETYPE`, and at boot for the root task image | one granule of memory that can be mapped into an address space |
 | `PageTable` | by `RETYPE` | one page table that can be installed in an address space |
 | `Tcb` | by `RETYPE`, and at boot for the root task | a task that can be configured and resumed |
@@ -90,7 +91,7 @@ The receiver gets the badge of the sender's capability in `x1`. So it can tell i
 
 ### The original flag
 
-The capability that `RETYPE` creates, or that boot creates, is the **original** capability of its object. There is exactly one per object, and a copy is never an original. An object is finalized when its original capability is removed (see "Finalization"). Capabilities placed in a TCB's embedded slots are also marked as bound to that task.
+The capability that `RETYPE` creates, or that boot creates, is the **original** capability of its object. There is exactly one per object, and a copy is never an original. A child untyped that `UNTYPED_SPLIT` creates carries the flag as well. An object is finalized when its original capability is removed (see "Finalization"). Capabilities placed in a TCB's embedded slots are also marked as bound to that task.
 
 ## CNodes
 
@@ -157,7 +158,7 @@ The page is a snapshot. Capabilities created later by `RETYPE` do not appear in 
 
 Each untyped capability has a **watermark**: how much of it has been used, counted from its base. A retype rounds the watermark up to the granule, takes the next granule as the new object, and moves the watermark past it. The new capability is the object's original and is inserted into the derivation list as a **child of the untyped** capability.
 
-As long as live children exist, the watermark only grows. So two live objects carved from the same untyped capability never overlap. An untyped capability cannot be split.
+As long as live children exist, the watermark only grows. So two live objects carved from the same untyped capability never overlap. `UNTYPED_SPLIT` cuts a smaller untyped capability from the same watermark, and that child counts as a child of the untyped just as an object does (see [Untyped split](#untyped-split)).
 
 The checks run in the following order, and the order is the important part.
 
@@ -189,6 +190,62 @@ No object needs further initialization.
 
 Memory goes back to its untyped capability when everything derived from it is gone. If the untyped has no descendants at the time of a `RETYPE`, no live object occupies its range, so the watermark restarts at the base. Typically a task calls `CAP_REVOKE` on the untyped, which finalizes every object cut from it, and then retypes the same memory again. The memory is zeroed again each time.
 
+A child untyped is a descendant too. The range of an untyped does not restart while one of its children exists, even when no object is left.
+
+`CAP_REVOKE` and `CAP_DELETE` do not zero the memory they free. A granule is zeroed when `RETYPE` makes the next object of it. A granule that is never retyped again can still hold old contents, so a task that wants a freed range erased has to retype every granule of it (see [Revoke and delete of a child](#revoke-and-delete-of-a-child)).
+
+## Untyped split
+
+`UNTYPED_SPLIT(untyped, granules, dest)` is system call 19. It cuts a smaller untyped capability, the **child**, out of an untyped capability, the **parent**. A task that holds only the child can make objects from the child's range and from nothing else. That is how a task gets a memory budget.
+
+| Register | Content |
+| --- | --- |
+| `x0` | the slot of the parent, an untyped capability |
+| `x1` | the size of the child in granules, at least 1 |
+| `x2` | an empty slot that receives the child |
+
+Both slots are in the caller's CNode. `x3` to `x5` are not read. The result in `x0` is 0 or an error code.
+
+The child starts at the parent's watermark, rounded up to the granule, and is exactly `x1` granules long. The parent's watermark moves past it. If the parent has no descendants, its watermark restarts at the base first, as for `RETYPE`. The call changes the two slots and nothing else: it touches no memory, uses no kernel resource and runs in constant time. `RETYPE` zeroes the memory of the child later, granule by granule, when it makes objects of it.
+
+The child is an original capability. It goes into the derivation list right after its parent, one level deeper, and its own watermark starts at 0. The following rules hold for it:
+
+- **Exact size**: every object is one granule, so a child of n granules yields exactly n objects and then answers `EXHAUSTED`. The parent keeps the rest of its range.
+- **No overlap**: the child lies below the parent's watermark, so the parent gives that range to nothing else while the child exists. Children and objects of one parent never overlap.
+- **Split again**: a child can be split like any untyped. The objects that come from a child and from its own children together are still at most the child's granules.
+- **No copy**: a child cannot be copied (`BAD_CAP`), like every untyped. One range therefore always has one watermark.
+- **Move**: `CAP_MOVE` puts a child into another CNode, and its descendants stay under it in the derivation list. Moving a child into the CNode of another task gives that task its budget. The task that moved it can then no longer name it, and takes the memory back by revoking the parent.
+
+`RETYPE` did not change, and `bootinfo::VERSION` stays 5. The root task uses a child untyped as the slab of each service it supervises (see [terminal.md](terminal.md#supervision)).
+
+### Revoke and delete of a child
+
+- **CAP_REVOKE on a child**: it removes everything that was made from the child and keeps the child. The memory goes back to the child, not to the parent. The child has no descendants any more, so its next `RETYPE` or split starts at the child's base again. The parent's watermark does not change.
+- **CAP_DELETE on a child**: it removes the child and everything that was made from it. The parent does not get the range back at that moment. The parent restarts at its base only when it has no descendants at all, which is the rule of [Memory reuse](#memory-reuse).
+- **CAP_REVOKE on the parent**: it removes the children, their children and every object made from any of them, in one call.
+- **A child that lies inside what it built**: if the slot of the revoked child lies in a CNode that the same revoke finalizes, the child is deleted as well. This is the case when a child was moved into the CNode of a task and that CNode was made from the same child. Every slot of a finalized CNode is emptied, whatever it holds.
+- **Erasing a child**: a revoke does not erase the range. To erase the whole range of a revoked child, a task retypes every granule of it and holds all the new capabilities until the last one is made. If it made and deleted one object at a time, the child would have no descendants after each delete and would hand out its first granule again and again.
+
+A child bounds memory, and with it the number of objects its holder can have at one time. It does not bound time. The kernel is still not preemptible, and `CAP_REVOKE` and `CAP_DELETE` still take time in proportion to the number of capabilities they remove. Copies count in that number, so the size of the child alone does not limit it. A revoke that can be interrupted and continued does not exist.
+
+> [!NOTE]
+> A child untyped is a budget of memory, not of time. `CAP_REVOKE` and `CAP_DELETE` on it are as long as the number of capabilities they remove, and the kernel is not preemptible.
+
+### Errors of UNTYPED_SPLIT
+
+The checks run in the order of the following table. A refused call changes nothing.
+
+| Code | Cause |
+| --- | --- |
+| `BAD_SIZE` (-27) | `x1` is 0. This is checked before the slots are looked at |
+| `BAD_SLOT` | the parent or the destination slot number is 0 or out of range |
+| `NOT_UNTYPED` | the parent slot is empty or holds another kind of capability |
+| `OCCUPIED` | the destination slot holds a capability. This includes the parent's own slot |
+| `EXHAUSTED` | the parent has not enough room left, the size overflows, or the last granule of the child could not be the address of an object |
+| `TOO_DEEP` | the child would exceed the depth limit `MAX_DEPTH` |
+
+The call cannot fail with `KERNEL_RESOURCE`, because it uses no kernel table.
+
 ## The derivation list
 
 All capabilities are linked into one doubly linked list in preorder, and every slot stores its depth. The descendants of a slot are the slots that follow it directly with a greater depth, so finding them needs no tree and no allocation. The following figure shows how the list grows from a boot capability through `RETYPE` and `CAP_COPY`, and what `CAP_REVOKE` and `CAP_DELETE` do.
@@ -201,10 +258,11 @@ Each operation changes the list as follows:
 
 - **Boot capability**: a root (depth 0) of its own list.
 - **RETYPE**: inserts the new capability right after the untyped, one level deeper.
+- **UNTYPED_SPLIT**: inserts the child untyped right after its parent, one level deeper.
 - **CAP_COPY**: inserts the copy right after its source, one level deeper. **Copies are children of their source**. That is what makes "revoke the parent" remove the copies, and it is the reason a copy can never outlive the capability it was made from.
 - **CAP_MOVE**: keeps the position in the list, the depth, the flags and the mapping record.
 
-The depth is capped at `MAX_DEPTH`. A `CAP_COPY` or `RETYPE` that would exceed it fails with `TOO_DEEP`, so the depth counter cannot overflow. Every list operation checks that the neighbours point back at the slot. If a link is broken the operation changes nothing and the kernel halts with `k0: FATAL cap derivation list corrupt`.
+The depth is capped at `MAX_DEPTH`. A `CAP_COPY`, `RETYPE` or `UNTYPED_SPLIT` that would exceed it fails with `TOO_DEEP`, so the depth counter cannot overflow. Every list operation checks that the neighbours point back at the slot. If a link is broken the operation changes nothing and the kernel halts with `k0: FATAL cap derivation list corrupt`.
 
 ## Copy, move, delete and revoke
 
@@ -226,7 +284,7 @@ These two are stricter than seL4 on purpose. In seL4, deleting a capability does
 > [!WARNING]
 > In K0, deleting any capability deletes everything derived from it. A copy never outlives its source, and an object dies with its original capability.
 
-Revoking an untyped finalizes everything cut from it. Within one revoke of an ancestor, an object's original may be removed before its copies, so a finalization callback must tolerate callbacks for copies of an object that is already finalized. All of them are gone before the system call returns.
+Revoking an untyped finalizes everything cut from it and removes its child untyped capabilities with everything made from them (see [Revoke and delete of a child](#revoke-and-delete-of-a-child)). Within one revoke of an ancestor, an object's original may be removed before its copies, so a finalization callback must tolerate callbacks for copies of an object that is already finalized. All of them are gone before the system call returns.
 
 ## Finalization and the pending list
 
@@ -255,10 +313,12 @@ The following table lists the capabilities and rights each system call requires.
 | `DEBUG_PUTC` | a `Console` with `W` |
 | `CONSOLE_READ` | a `Console` with `R` (only in images built with `console-input`) |
 | `RETYPE` | an `Untyped`, and a free destination slot in the caller's CNode |
+| `UNTYPED_SPLIT` | an `Untyped`, and a free destination slot in the caller's CNode |
 | `MAP` | a `Frame` whose rights cover the permission (`RO` needs `R`, `RW` needs `R\|W`, `RX` needs `R\|X`) or a `PageTable`, and an `AddrSpace` naming the target |
 | `UNMAP` | a `Frame` or `PageTable` that is mapped |
 | `TCB_CONFIGURE` | a `Tcb` in the `Inactive` state, an `AddrSpace` and a `CNode` |
 | `TCB_RESUME` | a `Tcb` in the `Stopped` state |
+| `TCB_STATUS` | a `Tcb`, in any state (see [scheduling.md](scheduling.md#asking-whether-a-task-ended)) |
 | `PART_SET_TABLE` | the `PartCtl` |
 | `PART_SET_DOMAIN` | the `PartCtl`, and a `Tcb` in the `Stopped` state |
 | `SEND`, `CALL` | an `Endpoint` with `W` |
@@ -282,7 +342,8 @@ The following table lists the error codes for slot problems and their meaning.
 | --- | --- |
 | `BAD_SLOT` | the slot number is 0, out of range, or the slot is empty (also when the task has no CNode bound) |
 | `BAD_CAP` | the slot holds a capability of the wrong kind, or one that cannot be copied or moved |
-| `NOT_UNTYPED` | `RETYPE` source is not an untyped |
+| `NOT_UNTYPED` | the source of `RETYPE` or `UNTYPED_SPLIT` is not an untyped |
+| `BAD_SIZE` (-27) | the granule count of `UNTYPED_SPLIT` is 0 |
 | `OCCUPIED` | the destination slot is not empty (this replaces the old `OUT_OF_SLOTS`, still -4) |
 | `NO_RIGHTS` | the capability lacks the right the call needs, or a copy mask leaves no rights |
 | `BAD_PERM` | the mapping permission or the rights mask is not valid |
@@ -310,15 +371,31 @@ The following table lists the error codes for slot problems and their meaning.
   - that a pair copy is all-or-nothing
   - that depth is bounded
   - that broken links stop the operation
-- **Model tests**: `random_operation_sequences_keep_every_invariant` runs random sequences of retype, copy, move, pair-bind, delete and revoke over both granules (160 worlds of 260 steps). After every step, it checks the following:
+- **Host unit tests of the split**: 17 of the 71 tests of `k0-cap` are about `UNTYPED_SPLIT`. They check the following:
+  - that the child starts on a granule boundary at the parent's watermark, and that the parent's watermark moves past it
+  - that every refused split leaves both slots as they were, including sizes that overflow and a range near the top of the address space
+  - that a child whose last granule could not be the address of an object is not made
+  - that a child yields exactly its granules and the parent keeps the rest
+  - that children and objects of one parent never overlap
+  - that revoking a child restarts the child and not the parent
+  - that deleting a child gives nothing back until the parent has no descendants
+  - that a child cannot be copied, and that it moves with everything under it
+  - that revoking an ancestor removes nested children and their objects
+  - that the depth of a split is bounded
+  - that a slab is used again in place after a revoke, round after round (`the_supervisor_recipe_reuses_the_slab_in_place`)
+  - that a child whose slot lies in a CNode made from it is deleted by its own revoke, and that the same revoke deletes the parent when the parent's slot lies there
+  - that the removal of a child untyped is reported once, as an original
+  - that erasing a revoked child needs all its granules held
+- **Model tests**: `random_operation_sequences_keep_every_invariant` runs random sequences of retype, split, copy, move, pair-bind, delete and revoke over both granules (160 worlds of 260 steps). After every step, it checks the following:
   - that the list is a valid preorder
   - that every live object has exactly one original
   - that no capability names a finalized object
   - that destroyed slot arrays are empty
   - that retype never hands out a live object's memory
+  - that a child untyped consists of whole granules, and that the children of one untyped do not overlap
 
-  It also asserts that the run exercised enough finalizations, task teardowns and memory reuse. A second test (`revoking_every_untyped_empties_the_world`) revokes every untyped capability after random activity and checks that no retyped object survives.
-- **Destruction tests**: they run a very deep derivation chain and deeply nested CNodes on a small fixed stack, to show that destruction is iterative.
+  It also asserts that the run exercised enough finalizations, task teardowns and memory reuse, and enough splits, splits of a child, objects made from a child and reuse of a child's range. A second test (`revoking_every_untyped_empties_the_world`) revokes every untyped capability after random activity and checks that no retyped object and no child untyped survives.
+- **Destruction tests**: they run a very deep derivation chain, deeply nested CNodes and a chain of 60,000 nested child untyped capabilities on a small fixed stack, to show that destruction is iterative.
 - **Boot self-tests**: the root task builds confined tasks, each with its own CNode and its own address space that maps only the image text and read-only data. Among other things, the tests check the following:
   - that slot numbers of the root task mean nothing in the confined CNode
   - that a read of a root-only address faults at exactly that address
@@ -331,6 +408,16 @@ The following table lists the error codes for slot problems and their meaning.
   - that revoked untyped memory is retyped again (to exhaustion, three rounds, zeroed each time)
 
   The markers are listed in `tools/qemu-boot-test.sh`. The script also requires an exact number of `k0: task fault` lines and exactly one `k0: unknown syscall` line. So a task that is resumed after it was destroyed, or that dies for the wrong reason, fails the test.
+- **Split self-test**: `test_split` in `userspace/root-task/src/main.rs` runs in every image and prints `root: untyped split tests pass`, after `root: timeout tests pass` and before `root: revocation tests pass`. It checks the following:
+  - that each refusal returns its error code and leaves no capability in the destination slot
+  - that a child can be neither copied nor mapped
+  - that a task built from a slab of 24 granules, with a budget of 8 granules that was split off the slab and moved into its CNode, gets exactly 8 objects from that budget. The task also checks from inside that revoking its budget gives the memory back to the budget, and that it can give the whole budget to a child and split that child again
+  - that the rest of the slab stays usable for the root task while the task uses up its budget
+  - that revoking the slab removes the task, its CNode, its address space and the budget in one call
+  - that the slab then yields exactly 24 frames again. Four of them are mapped and read over the whole granule and must be zero: the ones that held a last-level page table, the task's stack, the TCB and a frame the root task had written
+  - that after the slab is deleted the parent still makes objects
+
+  The task and the revoke run twice on the same slab, so the second round shows that the same memory and the same slots can be used again.
 
 The 16 KiB image boots and passes the boot checks on QEMU `-cpu max`, and it boots under HVF on Apple cores. The default 4 KiB image passes the boot matrix in CI.
 
@@ -339,15 +426,17 @@ The 16 KiB image boots and passes the boot checks on QEMU `-cpu max`, and it boo
 > [!NOTE]
 > Capability transfer does not exist yet. Capabilities cannot be sent over IPC, and tasks get capabilities only by `CAP_COPY` and `CAP_MOVE` into a CNode they already hold. Notifications and fault delivery to a handler task are not in the model yet, and there is one core. Timeouts exist (see [ipc.md](ipc.md)).
 
-- **Availability**: it is not isolated. The kernel no longer halts when every task is blocked, a task can bound its own waits with timeouts, and the kernel page tables and the address space registry can no longer be used up. A task that waits without a timeout can still wait forever if its partner never acts, so a server must give a timeout on every wait. There is no priority and no CPU budget, and a task that holds untyped memory can create many tasks and dilute the share of the others. The kernel is not preemptible, so a long system call such as `CAP_REVOKE` delays everybody. See GHSA-q99x-2wrv-358p in [SECURITY.md](../../SECURITY.md) for the state of the advisory.
+- **Availability**: it is not isolated. The kernel no longer halts when every task is blocked, a task can bound its own waits with timeouts, and the kernel page tables and the address space registry can no longer be used up. A task that waits without a timeout can still wait forever if its partner never acts, so a server must give a timeout on every wait. There is no priority and no CPU budget, and a task that holds untyped memory can create many tasks and dilute the share of the others. A child untyped limits how much memory such a task has, and so how many objects it can make, but nothing more. The kernel is not preemptible, so a long system call such as `CAP_REVOKE` delays everybody. See GHSA-q99x-2wrv-358p in [SECURITY.md](../../SECURITY.md) for the state of the advisory.
 - **A queued sender**: a sender already queued on an endpoint still delivers its message once more after its capability is revoked.
 - **Differences from seL4**: they are the following:
   - Single-level CSpace (no guards, no multi-level lookup).
   - Deleting a capability also deletes everything derived from it. An object dies with its original capability.
-  - All objects are exactly one granule, and an untyped cannot be split.
+  - All objects are exactly one granule. A smaller untyped is cut by a separate call, `UNTYPED_SPLIT`, with a size in whole granules, and not by `RETYPE`.
   - No capability transfer over IPC.
   - No hardware ASIDs: TTBR0 changes flush the whole TLB, as does every unmap, table detach and address space destruction.
 - **Control capabilities**: they are all or nothing. `Tcb`, `CNode` and `AddrSpace` capabilities carry no rights, so there is no reduced copy of one. Whoever holds such a capability has full control of the object, and a task is controlled by whoever holds a capability to its TCB, its CNode or its address space. `PartCtl` is all or nothing as well: one capability covers the table and the domains of all tasks, and it cannot be split into a part that sets the table and a part that places tasks.
 - **New code after boot**: it cannot be loaded. Because of W^X by capability rights, executable memory exists only in the root task image.
-- **Interrupts during revoke**: they are masked. The time of `CAP_REVOKE` and `CAP_DELETE` is proportional to the number of capabilities removed.
+- **Interrupts during revoke**: they are masked. The time of `CAP_REVOKE` and `CAP_DELETE` is proportional to the number of capabilities removed. `UNTYPED_SPLIT` does not change this: a child untyped bounds memory, not the time of a revoke, and a revoke that can be interrupted and continued does not exist.
+- **A child untyped is fixed**: it cannot be grown, shrunk or merged back into its parent. The parent gets the range of a deleted child back only when nothing derived from the parent is left.
+- **Revoke does not erase**: memory freed by `CAP_REVOKE` or `CAP_DELETE` is not zeroed until `RETYPE` makes an object of it again. A task that needs a freed range erased has to retype every granule of it.
 - **Not verified here**: anything in tier 3: any real board, KVM, Firecracker, Cloud Hypervisor, crosvm, the 16550 console driver (never run), GICs with real security extensions on hardware, and CPUs with `HCR_EL2.E2H` fixed to 1 (that path follows Linux and has not run anywhere). Tier 1 (`tools/boot-matrix.sh`, run in CI and locally) and tier 2 (by hand on 2026-11-11 and 2026-11-12, Apple M5 Pro, QEMU HVF) are the supported set. The UEFI rows are listed in [uefi.md](uefi.md).

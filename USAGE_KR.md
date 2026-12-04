@@ -89,7 +89,9 @@ $ grep -a 'k0: console drivers' <이미지 파일>
 | `k0: task fault ...`와 `k0: unknown syscall 65535, killing task` | 테스트가 일부러 일으킨 규칙 위반. 매번 규칙을 어긴 태스크만 멈춤. 정상 실행에서는 `k0: task fault` 줄이 정확히 6개, `k0: unknown syscall` 줄이 1개 나옴. `vault` feature를 포함해 빌드한 이미지에서는 `k0: task fault` 줄이 8개 나옴 |
 | `k0: kernel reserve <T> tables + <E> address space entries = <B> bytes in <N> ranges` | 커널이 넘겨 주는 메모리 범위마다 맨 위에 자기 페이지 테이블과 주소 공간 목록용 메모리를 따로 떼어 둠. `k0: untyped` 줄보다 먼저 출력됨. QEMU virt 512 MiB에서는 `262 tables + 130124 address space entries = 0x206000 bytes in 3 ranges`로 나오며, 항목 수는 이미지 크기에 따라 달라짐 |
 | `k0: memory <base> + <size> not handed out (<reason>)` | 메모리 범위가 너무 작아 그 예비 몫을 담지 못하거나, 몫을 매핑하지 못하거나, 온전한 페이지가 하나도 없어서 커널이 그 범위를 넘겨 주지 않음. 부팅은 계속됨. QEMU virt의 정상 실행에서는 나오지 않음 |
+| `root: tcb status tests pass` | 태스크가 시작 전인지, 살아 있는지, 끝났는지 알려 주는 호출(`TCB_STATUS`)이 각 상태의 태스크에 대해 올바른 답을 줌. `root: fault isolation tests pass` 뒤에 나옴 |
 | `root: timeout tests pass` | IPC 타임아웃 자가 테스트가 통과함 |
+| `root: untyped split tests pass` | 큰 블록에서 `UNTYPED_SPLIT`으로 잘라낸 8 그래뉼짜리 메모리 예산을 받은 태스크가 거기서 오브젝트를 정확히 8개 얻음. 그 뒤 블록을 회수해 처음부터 다시 사용했고, 거기서 읽은 프레임은 0이었음. `root: timeout tests pass` 뒤에 나옴 |
 | `root: slice test yield pass`, `root: slice test block pass` | 두 틱 사이에 CPU를 받은 태스크(`YIELD` 또는 앞선 태스크가 기다림)가 처음 만난 틱에 끊기지 않았음. `root: preempt test pass`보다 앞에 나옴 |
 | `root: preempt test pass` | 양보하지 않는 태스크는 여전히 타이머가 끊음 |
 | `root: partition refusal pass` | 시간 분할의 두 시스템 콜이 잘못된 요청을 모두 거부함(틀린 케이퍼빌리티, 형식이 틀린 표, 호출자의 도메인이 없는 표, 범위 밖의 도메인, 이미 실행된 태스크, 제어 케이퍼빌리티의 복사) |
@@ -220,7 +222,7 @@ $ cargo run -p k0-kernel --features console,terminal,vault-ed25519
 
 `cargo run`은 직렬 포트를 내 터미널에 연결해 QEMU를 시작합니다. 이때 QEMU 자신의 이스케이프 키는 `Ctrl-A`입니다(`Ctrl-A`를 누른 다음 `X`로 QEMU 종료). 따라서 `Ctrl-A`는 K0에 전달되지 않습니다.
 
-자가 테스트가 끝나면 루트 태스크가 볼트를 시작해 부트 시드를 넘기고, 터미널과 똑같이 연결한 적대적 태스크 둘을 돌리고(둘 다 거부되어 폴트로 끝나야 함), 관리자 케이퍼빌리티를 버린 뒤 터미널을 시작합니다. 부트 로그에는 `root: vault seeded`, `root: terminal console filter [...]`, `root: terminal wiring holds`, `k0: task fault` 두 줄, `root: service started`, 그다음 배너가 나옵니다. 입력 경로가 없는 머신에서는 `root: no console input, terminal not started`가 나옵니다. 처음 읽은 뒤에는 주기적인 `k0: tick N` 줄이 멈추고, `k0: tick lines off (console input in use)` 한 줄이 그 사실을 알립니다. 다음 세션에서 모든 명령은 `ok` 또는 `err <reason>` 중 정확히 한 줄로 끝납니다.
+자가 테스트가 끝나면 루트 태스크가 볼트를 다시 시작하는 방법을 시험해 보고, 볼트를 시작해 부트 시드를 넘기고, 터미널과 똑같이 연결한 적대적 태스크 둘을 돌리고(둘 다 거부되어 폴트로 끝나야 함), 관리자 케이퍼빌리티를 버린 뒤 터미널을 시작합니다. 부트 로그에는 `root: vault restart test pass`, `root: vault seeded`, `root: terminal console filter [...]`, `root: terminal wiring holds`, `k0: task fault` 두 줄, `root: terminal restart test pass`, `root: service started`, 그다음 배너가 나옵니다. 그 뒤로 터미널과 볼트가 계속 실행되는 동안 루트 태스크는 아무것도 출력하지 않습니다(아래 "터미널이나 볼트가 끝날 때" 참고). 입력 경로가 없는 머신에서는 `root: no console input, terminal not started`가 나옵니다. 처음 읽은 뒤에는 주기적인 `k0: tick N` 줄이 멈추고, `k0: tick lines off (console input in use)` 한 줄이 그 사실을 알립니다. 다음 세션에서 모든 명령은 `ok` 또는 `err <reason>` 중 정확히 한 줄로 끝납니다.
 
 ```
 K0 operator console, type 'help'
@@ -296,11 +298,43 @@ k0>
 - **하드웨어**: 16550 콘솔에는 입력이 없습니다. SBSA UART 경로, FIFO 오버런, 수신 타임아웃 인터럽트는 QEMU로 실행되지 않고 가짜 UART를 쓰는 호스트 테스트로만 다룹니다. UART 원인 없이 발생하는 인터럽트 선을 끊는 동작도 호스트 테스트로만 다룹니다. 플러드 상황에서 커널이 쓰는 시간을 머신에서 측정하는 테스트는 없습니다. 실제 하드웨어에서는 아무것도 돌려 보지 않았습니다.
 - **화면**: 입력 중에 커널 줄이 나타나면 화면의 줄은 갈라지지만 버퍼는 온전하며, Enter는 버퍼 전체를 실행합니다. `Console` 출력이 있는 태스크는 여전히 커널이나 루트 태스크 줄처럼 보이는 줄을 출력할 수 있고, 접두어를 인증하는 것은 없습니다. 터미널은 추가로 자기 현재 줄 안을 지울 수 있습니다.
 - **붙잡힌 바이트**: "프롬프트 전에 버림"은 UART에 도착한 바이트를 말합니다. 바이트를 붙잡아 두는 에뮬레이터나 어댑터는 나중에 전달합니다(QEMU가 그렇습니다).
-- **서비스**: 서비스 모드에는 서명 클라이언트가 아직 없습니다. 키는 만들어지고 보이지만 다른 태스크가 사용하지 않습니다. 터미널과 볼트는 죽어도 다시 시작되지 않습니다. 루트 태스크는 신뢰 대상입니다.
+- **서비스**: 서비스 모드에는 서명 클라이언트가 아직 없습니다. 키는 만들어지고 보이지만 다른 태스크가 사용하지 않습니다. 터미널과 볼트가 끝나면 루트 태스크가 부팅당 각각 최대 3번 다시 시작하며, 다시 시작한 볼트에는 키가 없습니다(아래 "터미널이나 볼트가 끝날 때" 참고). 루트 태스크는 신뢰 대상입니다.
 - **부트 로그**: 터미널 출력은 메모리 부트 로그의 사용자 몫을 소모합니다. 그 몫이 차면 이후 태스크 출력은 거기에 기록되지 않습니다.
 - **볼트**: 이전의 한계는 모두 유지됩니다. 구현은 검증을 받지 않았고, 부채널 분석이 없으며, 키는 승인된 난수 비트 생성기에서 나오지 않고, 영속성도 PQC도 없습니다. 볼트와 터미널의 가용성은 보호되지 않습니다.
 
 콘솔 인터럽트 번호가 틀려도 잃는 것은 입력 경로뿐이며, 부트 로그에 `k0: console input off (...)`가 나옵니다. 이유는 `no console`, `no receive driver for this uart`, `no usable interrupt in the device tree`, `register frame too small`, `console not attached`, `interrupt number out of range`, `interrupt not available`입니다. UART 원인 없이 계속 발생하는 인터럽트 선은 8번 진입한 뒤 `k0: console input off (interrupt N fired without a uart cause)`와 함께 꺼집니다. 입력이 켜지면 부트 로그에 `k0: console input on (pl011 irq 33)`이 나옵니다. 인터럽트 번호는 플랫폼 줄(`k0: platform con=pl011@0x9000000,irq33 ...`)에 들어 있으므로, 이번 변경 이전에 만든 `K0_PIN`은 더 이상 맞지 않아 다시 만들어야 합니다.
+
+### 터미널이나 볼트가 끝날 때
+
+터미널 이미지에서 루트 태스크는 터미널과 볼트를 지켜봅니다. 두 번째 틱마다, 곧 2초마다 두 태스크가 아직 살아 있는지 커널에 묻습니다. 정상 세션에서는 루트 태스크의 줄이 나오지 않습니다. 태스크가 예를 들어 폴트로 끝나면, 루트 태스크는 그 태스크를 만든 메모리를 되찾고 같은 자리에 서비스를 다시 시작합니다. 서비스마다 부팅당 최대 3번 다시 시작하고, 그때마다 먼저 더 오래 기다립니다. 적어도 2틱, 그다음 8틱, 그다음 32틱입니다.
+
+다음 표는 `root: service started` 뒤에 루트 태스크가 출력할 수 있는 줄과 각각의 의미입니다.
+
+| 줄 | 의미 |
+| --- | --- |
+| `root: terminal ended, restart 1 of 3 after at least 2 ticks` | 터미널 태스크가 끝났음. 대기 뒤에 돌아옴. 숫자는 `restart 3 of 3 after at least 32 ticks`까지 올라감 |
+| `root: terminal started again` | 새 터미널 태스크가 실행됨. 배너와 프롬프트가 다시 나오고, 입력하던 것은 사라짐 |
+| `root: vault ended and erased, restart 1 of 3 after at least 2 ticks` | 볼트 태스크가 끝났고 그 메모리를 지웠음. 대기 뒤에 키가 없는 볼트가 돌아옴 |
+| `root: vault started again without a key` | 새 볼트 태스크가 실행됨. 시드도 키도 없고 받을 수도 없음. `vault status`는 `state=zeroized`를 보여 줌 |
+| `root: terminal ended, no console input, not started again` | 터미널이 끝났고 커널에 콘솔 입력 경로가 없어서, 새 터미널이 읽을 것이 없음 |
+| `root: terminal ended, restart budget spent, not started again` | 터미널이 세 번째로 다시 시작한 뒤에 끝났음. 재부팅할 때까지 내려가 있음 |
+| `root: vault ended and erased, restart budget spent, not started again` | 볼트가 세 번째로 다시 시작한 뒤에 끝났음. 재부팅할 때까지 내려가 있음 |
+| `root: vault stopped and erased, no terminal` | 터미널이 완전히 내려가서 루트 태스크가 볼트를 멈추고 그 메모리를 지웠음 |
+| `root: vault ended and erased, no terminal, not started again` | 볼트가 다시 시작을 기다리던 중에 터미널이 완전히 내려갔음 |
+| `root: supervision over` | 남은 서비스가 없음. 터미널을 다시 쓰려면 재부팅해야 함 |
+
+> [!IMPORTANT]
+> 다시 시작한 볼트에는 키가 없고, 머신을 다시 부팅할 때까지 키를 만들 수 없습니다. 부트 시드는 첫 볼트에 한 번 넘겼고, 루트 태스크는 사본을 남기지 않습니다.
+
+`vault-ed25519`에서는 그런 볼트에 `vault keygen ed25519`와 `vault pubkey`가 `err zeroized`로 답합니다. 실행 중인 볼트가 없는 동안에는, 5틱 안에 받는 볼트가 없는 볼트 명령이 `err vault-timeout`으로 답합니다.
+
+여기서 다루지 않는 것은 다음과 같습니다.
+
+- **멈춰 있는 태스크**: 루트 태스크는 끝난 태스크만 알아챕니다. 끝나지 않은 채 멈춰 있는 터미널이나 볼트는 살아 있는 것으로 보입니다.
+- **루트 태스크 자신**: 신뢰 대상이며, 루트 태스크를 지켜보는 것은 없습니다. 서비스를 실행하는 동안 자기 점검 하나가 실패하면 `root: FAIL ...`을 출력하고, 볼트의 메모리를 지우기를 시도한 뒤(`root: vault erased before exit` 또는 `root: vault not erased`) 종료합니다.
+- **테스트**: 세션 중에 실제 터미널이나 실제 볼트를 끝내는 테스트는 없습니다. 대기와 3번이라는 한도는 호스트에서 커널을 대신하는 모형으로 테스트하고, 터미널 이미지는 부팅할 때마다 서비스별로 재시작 한 번을 대기 없이 시험합니다(`root: vault restart test pass`, `root: terminal restart test pass`).
+
+설계는 [design/kr/terminal_KR.md](design/kr/terminal_KR.md#감독)에 있습니다.
 
 ## UEFI로 부팅
 
@@ -413,7 +447,7 @@ $ tools/qemu-boot-test.sh                                 # QEMU에서 부팅하
 $ tools/boot-matrix.sh                                    # 지원하는 구성을 전부 부팅(16 KiB 이미지, 고정 이미지, UEFI 로더 이미지도 빌드함)
 ```
 
-- `tools/host-test.sh`는 호스트 테스트 415개를 실행합니다(그 밖의 호스트에서는 327개). 커널의 부분 하나하나를 내 컴퓨터에서 일반 프로그램처럼 돌리는 작은 테스트(단위 테스트)입니다. **퍼징**도 합니다. 디바이스 트리 파서와 UEFI 로더의 계획 코드에 무작위로 망가뜨린 입력을 넣어 충돌을 찾는 방법입니다. 415개는 `k0-abi` 15개, `k0-cap` 54개, `k0-boot` 85개, `k0-efi` 33개, `k0-conin` 19개, `k0-slice` 9개(틱이 실행 중인 태스크를 끊을지 정하는 규칙을 스케줄러 모델로 검사), `k0-part` 36개(시간 분할 표가 있을 때의 스케줄러 판정과 틱 시각의 산술을 검사하고, Lean 모델의 기록된 결과와도 비교), `k0-vault` 31개(Ed25519를 포함하면 20개, 없으면 11개), `k0-term` 45개(`vault` feature를 포함하면 24개, 없으면 21개), `k0-mm` 44개씩 두 페이지 크기분입니다. 메모리 관리 테스트는 ARM 명령을 사용하므로 ARM 컴퓨터(Apple Silicon Mac이나 Linux arm64)에서만 돌고, 그 밖의 호스트의 개수는 그 88개를 뺀 것입니다.
+- `tools/host-test.sh`는 호스트 테스트 457개를 실행합니다(그 밖의 호스트에서는 369개). 커널의 부분 하나하나를 내 컴퓨터에서 일반 프로그램처럼 돌리는 작은 테스트(단위 테스트)입니다. **퍼징**도 합니다. 디바이스 트리 파서와 UEFI 로더의 계획 코드에 무작위로 망가뜨린 입력을 넣어 충돌을 찾는 방법입니다. 457개는 `k0-abi` 16개, `k0-cap` 71개(그 가운데 17개는 untyped 메모리 분할에 관한 것), `k0-boot` 85개, `k0-efi` 33개, `k0-conin` 19개, `k0-slice` 9개(틱이 실행 중인 태스크를 끊을지 정하는 규칙을 스케줄러 모델로 검사), `k0-part` 36개(시간 분할 표가 있을 때의 스케줄러 판정과 틱 시각의 산술을 검사하고, Lean 모델의 기록된 결과와도 비교), `k0-sup` 20개(루트 태스크가 터미널과 볼트를 다시 시작하는 규칙을 커널을 대신하는 모형으로 검사), `k0-vault` 35개(Ed25519를 포함하면 22개, 없으면 13개), `k0-term` 45개(`vault` feature를 포함하면 24개, 없으면 21개), `k0-mm` 44개씩 두 페이지 크기분입니다. 메모리 관리 테스트는 ARM 명령을 사용하므로 ARM 컴퓨터(Apple Silicon Mac이나 Linux arm64)에서만 돌고, 그 밖의 호스트의 개수는 그 88개를 뺀 것입니다.
 - `tools/qemu-boot-test.sh`는 커널을 부팅하고, 로그를 정해진 순서대로 한 줄씩 확인합니다. 에러 줄이 하나라도 나오면 실패하고, 일부러 일으킨 폴트 줄의 개수를 정확히 맞춘 뒤 QEMU를 끕니다. 루트 태스크의 타임아웃 테스트는 실제 타이머 틱을 기다리므로, 부팅 한 번이 그 테스트가 생기기 전보다 약 4초 더 걸립니다. 시간 조각 테스트는 두 번 실행해 합계 약 4초가 걸리며, 이를 대신한 이전 선점 테스트는 약 1초가 걸렸습니다. 시간 분할 테스트는 9틱짜리 표를 한 바퀴 돌리므로 약 15초를 더하고, 그래서 부팅 테스트 한 번은 이제 약 25초가 걸립니다. 판정 직전에는 `boot-test: partition window retries: N`도 출력합니다. 호스트가 QEMU를 멈춰 세워서 창 테스트를 다시 실행해야 했던 횟수입니다. 스크립트는 이 수로 판정하지 않습니다. `root: teardown tests pass`와 `root: timeout tests pass` 사이의 틱 줄도 세어 4개 이상을 요구하는데, 이것이 타임아웃이 일찍 끝나지 않는지 확인하는 방법입니다. 성공하면 `boot-test: pass`를 출력하고 전체 로그를 `target/qemu-boot-test.log`에 남깁니다. 머신은 앞의 `K0_QEMU_*` 변수에서 가져옵니다. 맞는 크기의 untyped 영역이 없는 메모리 배치에서는 루트 태스크가 재사용 시험을 건너뛰므로, 그때는 `K0_BOOT_REUSE=skip`을 받습니다. 커널 줄을 **직렬 포트**에서 읽으므로 콘솔 드라이버가 있는 이미지가 필요합니다. 콘솔 없는 이미지는 뒤의 "콘솔 없는 이미지 시험"을 보세요. 직렬 로그에 커널 줄이 하나도 없으면 콘솔 feature 없이 빌드한 커널이 아닌지 알려 주는 힌트를 출력합니다.
 - `tools/boot-matrix.sh`는 K0가 지원한다고 말하는 **구성마다** 커널을 부팅해서 결과를 확인합니다. GICv3와 GICv2의 QEMU virt를 EL1과 EL2에서 부팅하고, CPU 모델 세 가지, 코어 4개, 16 KiB 이미지, 다른 적재 주소, `xlnx-versal-virt`, 고정 이미지, 서명 오라클이 있는 이미지도 부팅합니다. 이미지가 물리 타이머를 건드리지 않는지는 정적으로 검사합니다. 행렬은 HVF가 있는 Mac에서 82행, CI에서 71행입니다. 행 이름을 인자로 주면 그 행만 돌립니다. CI가 이것을 실행합니다. 부팅 행의 창 테스트가 재시도를 했으면 행렬은 그 행을 한 번 더 돌리고, 두 번째 실행도 재시도를 했으면 그 행을 실패로 처리합니다(`matrix: <row> FAIL (the window test needed its retry in two runs)`).
 
@@ -459,7 +493,7 @@ Apple Silicon Mac에서는 `K0_MATRIX_HVF=1 tools/boot-matrix.sh`로 QEMU의 HVF
 | `term-uefi`, `term-uefi-acpi` | UEFI 로더를 거치는 터미널 이미지(디바이스 트리 경로와 ACPI 경로) |
 | `hvf-term` | HVF에서의 터미널 이미지(Mac 전용) |
 
-`tools/term-test.py <이미지>`는 QEMU의 직렬 포트를 파이프에 연결해 이미지를 부팅하고 정해진 세션을 실행합니다. 모든 명령과 오류, 지우기와 취소, CR LF, ESC 시퀀스, 너무 긴 줄, 키 생성, 공개 키 형식, zeroize, 줄 끝 없는 200 kB, 연속 2000줄, 직렬 브레이크, 그리고 QEMU 8.0 이상에서는 브레이크 2000번의 폭주를 다룹니다. `tools/qemu-boot-test.sh`는 이미지가 보여야 할 것을 알려 주는 `K0_BOOT_INPUT=on|off`와 `K0_BOOT_SERVICE=vault|plain|none`, 그리고 판정만 하는 모드 `K0_BOOT_JUDGE`도 이해합니다. 터미널 이미지는 터미널 없는 같은 이미지보다 `k0: task fault` 줄이 두 개 더 나오므로(볼트 없이 8개, 볼트와 함께 10개) `K0_BOOT_FAULTS`를 사용하세요.
+`tools/term-test.py <이미지>`는 QEMU의 직렬 포트를 파이프에 연결해 이미지를 부팅하고 정해진 세션을 실행합니다. 모든 명령과 오류, 지우기와 취소, CR LF, ESC 시퀀스, 너무 긴 줄, 키 생성, 공개 키 형식, zeroize, 줄 끝 없는 200 kB, 연속 2000줄, 직렬 브레이크, 그리고 QEMU 8.0 이상에서는 브레이크 2000번의 폭주를 다룹니다. `tools/qemu-boot-test.sh`는 이미지가 보여야 할 것을 알려 주는 `K0_BOOT_INPUT=on|off`와 `K0_BOOT_SERVICE=vault|plain|none`, 그리고 판정만 하는 모드 `K0_BOOT_JUDGE`도 이해합니다. 터미널 이미지는 터미널 없는 같은 이미지보다 `k0: task fault` 줄이 두 개 더 나오므로(볼트 없이 8개, 볼트와 함께 10개) `K0_BOOT_FAULTS`를 사용하세요. `K0_BOOT_SERVICE=vault`나 `plain`이면 부팅 테스트는 `root: service started` 앞에 `root: terminal restart test pass`도 기대하고, `vault`이면 시드에 관한 줄 앞에 `root: vault restart test pass`도 기대합니다. `tools/term-test.py`는 프롬프트 뒤의 출력에 `root: `가 나타나면 세션을 실패로 처리합니다. 루트 태스크는 터미널이나 볼트가 끝났을 때만 거기에 출력하기 때문입니다.
 
 ### 콘솔 없는 이미지 시험
 
@@ -542,5 +576,10 @@ $ lake exe vectors --check ../../crates/k0-part/src/model_vectors.txt
 | 화면에 펌웨어 메시지나 펌웨어 메뉴만 나옴 | 펌웨어가 로더를 시작하지 못했거나, 로더가 거부해서 펌웨어가 다음으로 넘어간 것입니다. `k0-loader:` 줄이 있는지 보세요. 없다면 `.efi` 파일이 있는지, `K0_QEMU_ESP`를 사용했다면 드라이브가 보이는지 확인하세요 |
 | 터미널에 `k0> ` 프롬프트가 나오지 않음 | 이미지를 `terminal`(과 `console-input`) 없이 빌드했거나, 로그에 `k0: console input off (...)` 또는 `root: no console input, terminal not started`가 있습니다. `--features console,terminal,vault-ed25519`로 빌드하고 부트 로그에서 이유를 읽으세요 |
 | 입력해도 반응이 없거나 `Ctrl-A`가 전달되지 않음 | `cargo run`에서는 QEMU가 `Ctrl-A`를 자기 몫으로 씁니다. 16550 콘솔에는 입력이 전혀 없습니다 |
+| `root: terminal ended, restart ...`가 나오고 나중에 배너가 다시 나옴 | 터미널 태스크가 끝나서 루트 태스크가 새 터미널을 시작했습니다. 입력하던 것은 사라졌습니다. 그 앞에 `k0: task fault` 줄이 있는지 보면 터미널이 폴트로 끝났는지 알 수 있습니다. "터미널이나 볼트가 끝날 때"를 참고하세요 |
+| `root: vault ended and erased, ...`나 `root: vault started again without a key`가 나오거나, 키를 지운 적이 없는데 `vault status`가 `state=zeroized`를 보여 줌 | 볼트 태스크가 끝났습니다. 그 메모리는 지워졌고, 그 자리에 시작한 볼트에는 키가 없습니다. 키를 다시 얻으려면 재부팅하세요 |
+| 줄이 `not started again`으로 끝나거나 `root: supervision over`가 나옴 | 서비스가 재시작 3번을 다 썼거나, 콘솔 입력 경로가 없는 머신에서 터미널이 끝났습니다. 그 서비스는 재부팅할 때까지 내려가 있습니다 |
+| `root: vault erased before exit` 또는 `root: vault not erased`가 나옴 | 서비스를 실행하는 동안 루트 태스크의 점검이 실패했습니다. 그 앞의 `root: FAIL ...` 줄에 단계 이름이 있습니다. 루트 태스크는 종료했고 더 이상 서비스를 지켜보지 않습니다 |
+| `term-test: FAIL kernel line during the session`에 `root: ` 줄이 보임 | 스크립트 세션 중에 터미널이나 볼트가 끝나서 루트 태스크가 그것을 알렸습니다. 정상 세션에서는 일어나지 않아야 합니다. 스크립트가 알려 주는 로그 파일을 읽으세요 |
 | 터미널 이미지에서 `boot-test`가 `k0: task fault` 줄 수 때문에 실패 | 그 이미지는 터미널 없는 이미지보다 2개 더 출력합니다(8개 또는 10개). `K0_BOOT_FAULTS`를 사용하세요 |
 | 이전에 만든 `K0_PIN`이 더 이상 맞지 않음 | 플랫폼 줄에 이제 콘솔 인터럽트(`irq33`)가 들어 있습니다. 핀을 다시 만드세요 |

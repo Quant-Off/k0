@@ -105,6 +105,10 @@ The system call number is in `x8`. Arguments are in `x0` to `x5`, and the result
 | 16 | `CONSOLE_READ` | read one byte of console input (only in an image built with `console-input`, see below); needs a `Console` capability with the read right |
 | 17 | `PART_SET_TABLE` | set the time partition table; needs the `PartCtl` capability (see [scheduling.md](scheduling.md#the-control-capability-and-the-two-system-calls)) |
 | 18 | `PART_SET_DOMAIN` | put a task that has not run yet in a time partition domain; needs the `PartCtl` capability |
+| 19 | `UNTYPED_SPLIT` | cut a smaller untyped capability of a given number of granules out of an untyped capability, into a destination slot the caller names (see [capabilities.md](capabilities.md#untyped-split)) |
+| 20 | `TCB_STATUS` | ask whether a task has not started, is alive or has ended; needs a `Tcb` capability and changes nothing (see [scheduling.md](scheduling.md#asking-whether-a-task-ended)) |
+
+`TCB_STATUS` is the only call whose successful result in `x0` is not always 0: it returns 0, 1 or 2 for the three answers, and a negative value is still an error.
 
 > [!IMPORTANT]
 > An unknown number is not just an error code. K0 treats it as a sign that the task is broken or hostile, prints `k0: unknown syscall N, killing task`, and terminates the caller.
@@ -120,6 +124,8 @@ k0: task fault dabort-lower (esr 0x92000046 elr 0x400398 far 0x0), killing task
 ```
 
 It then calls `kill_current`, which runs the teardown described in [scheduling.md](scheduling.md#teardown). It removes the task from whatever queue it is in, cuts the reply links in both directions and marks the task `Dead`. Because the reply links are cut, the task waiting for this task's reply wakes with `NO_REPLY` (see [ipc.md](ipc.md)). `EXIT` and an unknown system call use the same path.
+
+Nothing is sent to another task when a task ends this way. A task that holds the `Tcb` capability of the dead task can ask with `TCB_STATUS` and gets `ENDED`, without a reason (see [scheduling.md](scheduling.md#asking-whether-a-task-ended)).
 
 ### The finish path
 
@@ -137,7 +143,7 @@ When the running domain has no ready task (for example its last runnable task di
 | `k0: idle (waiting for a timeout)` | the first time the kernel idles while at least one waiter has a deadline |
 | `k0: all tasks stopped (none ready, no timeout pending)` | the first time the kernel idles while no waiter has a deadline |
 
-In the second state nothing can wake a task today, because there are no notification objects and no device interrupts for tasks other than console input. The machine stays idle. In an image with `console-input`, a task that waits for console input counts as a waiter: when that is the only thing left to wait for, the kernel prints nothing, which is the normal state of a terminal image. The second line is printed only when there is neither a timed waiter nor a console waiter. While a table that names a domain other than the root domain is set or pending, the first line is not printed, and the second is printed only when no domain has a ready task or a timed waiter and no task waits for console input. `tools/qemu-boot-test.sh` treats any line that starts with `k0: all tasks` as a failure.
+In the second state nothing can wake a task today, because there are no notification objects and no device interrupts for tasks other than console input. The machine stays idle. In an image with `console-input`, a task that waits for console input counts as a waiter: when that is the only thing left to wait for, the kernel prints nothing. A terminal image in service also has a timed waiter, the root task between two polls of its supervisor, and the first line was already printed once during the self-tests, so it prints nothing either. The second line is printed only when there is neither a timed waiter nor a console waiter. While a table that names a domain other than the root domain is set or pending, the first line is not printed, and the second is printed only when no domain has a ready task or a timed waiter and no task waits for console input. `tools/qemu-boot-test.sh` treats any line that starts with `k0: all tasks` as a failure.
 
 ### The exit check
 
@@ -179,7 +185,7 @@ The test also requires the ordered markers, among them `k0: task fault dabort-lo
 ## Known gaps
 
 > [!NOTE]
-> A faulting task is always killed. Delivering the fault to a handler task over IPC, so that a pager or supervisor can respond, is planned but does not exist yet.
+> A faulting task is always killed. Delivering the fault to a handler task over IPC, so that a pager or supervisor can respond, is planned but does not exist yet. What exists is `TCB_STATUS`: a holder of the task's `Tcb` capability can ask whether the task ended, and learns neither when nor why.
 
 - Any exception at EL1 other than an interrupt is **fatal**. The kernel does not recover from its own faults: the fatal vector path prints a diagnosis and halts the whole system. A kernel invariant violation found by the kernel's own checks stops the system the same way through `k0_arch::fatal`.
 - A task that faults or makes an unknown system call kills only itself. If no task is ready afterwards, the kernel idles instead of stopping (see [The finish path](#the-finish-path)). A task that waits without a timeout can still wait forever if its partner never acts, and the scheduler has no priority and no CPU budget (GHSA-q99x-2wrv-358p is still listed as affecting 0.1.0 and earlier). Isolation does not cover availability.

@@ -21,7 +21,7 @@
 - `crates/k0-sched/src/lib.rs`(`Core`를 둘러싼 큐와 설치된 태스크)
 - `crates/k0-arch/src/irq.rs`의 타이머
 - `crates/k0-ipc/src/lib.rs`의 `teardown`
-- `kernel/src/syscall.rs`의 `sys_tcb_configure`, `sys_tcb_resume`, `sys_part_set_table`, `sys_part_set_domain`, `k0_preempt`, `k0_leave`, `wait_for_work`, `kill_current`, `finish`
+- `kernel/src/syscall.rs`의 `sys_tcb_configure`, `sys_tcb_resume`, `sys_tcb_status`, `sys_part_set_table`, `sys_part_set_domain`, `k0_preempt`, `k0_leave`, `wait_for_work`, `kill_current`, `finish`
 
 이 문서는 현재 `main` 브랜치(미배포)를 기준으로 합니다.
 
@@ -319,6 +319,33 @@ n번 틱은 `T0 + n * P`에 옵니다. `T0`는 부팅 때 타이머를 설정하
 
 죽은 태스크의 프레임은 정리가 해제하지 않습니다. 프레임은 `Dead` TCB로 남고, `TCB_CONFIGURE`와 `TCB_RESUME`이 이를 거부하므로 죽은 태스크는 다시 시작되지 않습니다. 그 메모리는 TCB의 원본 케이퍼빌리티를 삭제하거나 그것이 나온 untyped를 회수한 뒤, untyped를 다시 retype할 때 재사용되며 그때 프레임은 다시 0으로 지워집니다. 단순히 종료만 한 태스크는 그때까지 묶인 케이퍼빌리티 두 개를 유지합니다.
 
+## 태스크가 끝났는지 묻기
+
+`TCB_STATUS`는 시스템 콜 20번입니다. `Tcb` 케이퍼빌리티를 가진 쪽에게 그 태스크가 시작됐는지, 끝났는지를 알려 줍니다. `x0`은 호출자 CNode 안에서 `Tcb` 케이퍼빌리티가 든 슬롯입니다. 결과는 `x0`으로 돌아오고, 다음 표와 같이 태스크의 상태만으로 정해집니다.
+
+| 결과 | 값 | 태스크 상태 |
+| --- | --- | --- |
+| `NOT_STARTED` | 0 | `Inactive` 또는 `Stopped`. 구성되지 않았거나, 구성됐지만 재개된 적이 없음 |
+| `ALIVE` | 1 | `Ready`, `Running`, 또는 블록된 상태 가운데 하나(`BlockedSend`, `BlockedRecv`, `BlockedCall`, `BlockedReply`, `BlockedConsole`) |
+| `ENDED` | 2 | `Dead`. 태스크가 종료했거나, 폴트를 냈거나, 알 수 없는 시스템 콜을 했거나, 정리됨 |
+
+음수 결과는 에러입니다. `BAD_SLOT`은 슬롯 번호가 0이거나 범위 밖이거나 슬롯이 비어 있다는 뜻입니다. `BAD_CAP`은 슬롯에 다른 종류의 케이퍼빌리티가 들어 있다는 뜻입니다. 다른 시스템 콜은 모두 성공하면 0을 반환하므로, 성공한 결과가 `x0`에서 0이 아닐 수 있는 호출은 이것뿐입니다. 값은 `crates/k0-abi/src/lib.rs`의 `tcb_status` 모듈에 있습니다.
+
+이 호출의 성질은 다음과 같습니다.
+
+- **아무것도 바꾸지 않음**: TCB의 상태 필드를 읽을 뿐 아무것도 쓰지 않습니다. 성공한 호출도 거부된 호출도 슬롯, TCB, 큐, 스케줄러를 그대로 둡니다.
+- **이유를 알리지 않음**: 태스크가 왜 끝났는지는 알려 주지 않습니다. 종료 코드와 끝나는 방식은 끝나는 태스크가 고르는 값이므로, 커널은 이를 판단의 근거로 내놓지 않습니다. 블록된 상태들도 서로 구분해 주지 않습니다.
+- **한 번도 실행되지 않은 태스크**: 처음 실행되기 전에 정리된 태스크도 `ENDED`입니다.
+- **답은 바뀌지 않음**: `Dead`는 마지막 상태입니다. 정리는 `Dead` 태스크에서 곧바로 돌아오고, `TCB_CONFIGURE`는 `Inactive`만, `TCB_RESUME`은 `Stopped`만 받기 때문입니다. 그래서 이따금 묻는 쪽도 태스크가 끝난 것을 놓칠 수 없습니다. `Tcb` 케이퍼빌리티가 있는 동안 답은 계속 `ENDED`입니다. 그 케이퍼빌리티가 삭제되면 슬롯이 비므로 답은 `BAD_SLOT`입니다.
+- **물을 수 있는 쪽**: `Tcb` 케이퍼빌리티에는 권한이 없으므로 그것을 가진 쪽은 누구나 물을 수 있습니다. 태스크는 자기 자신에 대해서도 물을 수 있고 `ALIVE`를 받습니다.
+- **물을 때만**: 태스크가 끝나도 커널은 아무것도 보내지 않습니다. 알림이 없고, 폴트를 핸들러 태스크에 전달하지도 않습니다([exceptions_KR.md](exceptions_KR.md) 참고). 알고 싶은 쪽이 묻고, 또 물어야 합니다.
+- **모든 이미지에 있음**: 이 호출에는 feature가 필요 없습니다.
+
+> [!NOTE]
+> 커널은 태스크가 끝났다는 것을 스스로 누구에게도 알리지 않습니다. `Tcb` 케이퍼빌리티를 가진 쪽이 물어야 하며, 이유는 알 수 없고 끝나지 않은 채 멈춰 있는 태스크에 대해서도 알 수 없습니다.
+
+터미널 이미지의 루트 태스크는 이 호출로 터미널과 볼트를 감독합니다([terminal_KR.md](terminal_KR.md#감독) 참고).
+
 ## 실행할 태스크가 없을 때
 
 실행할 태스크가 없어도 커널은 더 이상 코어를 파킹하지 않습니다. `kernel/src/syscall.rs`의 `wait_for_work`가 다음 세 경우에 넘겨받습니다.
@@ -338,7 +365,7 @@ n번 틱은 `T0 + n * P`에 옵니다. `T0`는 부팅 때 타이머를 설정하
 - `k0: idle (waiting for a timeout)`: 기한이 있는 대기자가 하나 이상 있습니다.
 - `k0: all tasks stopped (none ready, no timeout pending)`: 기한이 있는 대기자도 콘솔 입력을 기다리는 태스크도 없습니다. 지금은 Notification 오브젝트도, 콘솔 입력을 제외한 태스크용 장치 인터럽트도 없으므로 이 상태에서는 어떤 것도 태스크를 깨울 수 없고, 머신은 idle 상태로 남습니다.
 
-기다릴 것이 콘솔 입력뿐이면(`console-input` 이미지) 커널은 아무것도 출력하지 않으며, 이것이 터미널 이미지의 정상 상태입니다.
+기다릴 것이 콘솔 입력뿐이면(`console-input` 이미지) 커널은 아무것도 출력하지 않습니다. 서비스 중인 터미널 이미지가 조용한 이유는 따로 있습니다. 루트 태스크가 감독자의 폴과 폴 사이에 타임아웃을 걸고 기다리므로([terminal_KR.md](terminal_KR.md#감독) 참고) 기한이 있는 대기자가 있고, 첫 번째 줄은 자가 테스트 중에 이미 한 번 출력됐기 때문입니다.
 
 루트 도메인이 아닌 도메인이 적힌 표가 정해져 있거나 보류 중인 동안에는 빈 창에서 기다리는 것이 정상이므로 첫째 줄은 출력하지 않습니다. 둘째 줄은 그때도 한 번 출력합니다. 어느 도메인에도 준비된 태스크가 없고, 어느 도메인에도 기한이 있는 대기자가 없고, 콘솔 입력을 기다리는 태스크도 없을 때입니다. 어떤 표에도 없는 도메인의 준비된 태스크는 끝내 실행되지 않지만, 이 검사에서는 준비된 것으로 셉니다.
 
@@ -353,13 +380,14 @@ EL0에서 받은 SError는 여전히 머신 전체를 정지시키며, `k0_arch:
 
 - 목표값까지 세고 종료하는 태스크를 만들고 기다림
 - 구성되지 않은 태스크, 이미 재개한 태스크, 죽은 태스크의 재개를 거부
+- 태스크가 보일 수 있는 상태마다 `TCB_STATUS`로 물음([부팅 때의 상태 테스트](#부팅-때의-상태-테스트) 참고)
 - 슬라이스 테스트(`userspace/root-task/src/timeslice.rs`) 실행: 양보하지 않는 태스크가 여전히 타이머에 선점되는지, 그리고 양보나 블록으로 CPU를 받은 태스크가 처음 맞는 틱에 끊기지 않는지 확인
 - 시간 분할 테스트(`userspace/root-task/src/partition.rs`) 실행([부팅 때의 시간 분할 테스트](#부팅-때의-시간-분할-테스트) 참고)
 - 스레드 포인터 레지스터가 태스크 사이에 새지 않는지 확인
 - 자기 CNode와 자기 주소 공간을 가진 격리 태스크를 만들고, 루트 태스크의 슬롯 번호가 거기서 아무 의미가 없는지 확인
 - 모든 상태(inactive, stopped, ready, send·receive·call에서 블록, 응답 대기, 응답 자격 보유, 엔드포인트 큐의 머리·중간·꼬리)의 태스크 삭제, 태스크가 줄 서 있는 엔드포인트 삭제, CNode 회수 또는 주소 공간 삭제로 태스크 종료, 태스크가 자기 TCB를 삭제하고 자신이 잘려 나온 untyped를 회수하는 경우
 
-`tools/qemu-boot-test.sh`는 마커 `root: child exit test pass`, `root: slice test yield pass`, `root: slice test block pass`, `root: preempt test pass`, `root: partition refusal pass`, `root: partition window pass`, `root: isolation tests pass`, `root: violation tests pass`, `root: teardown tests pass`, `root: revocation tests pass`, `root: partition sealed`, `root: sched tests pass`를 요구하고, 그 뒤에 타이머 틱이 적어도 하나 더 나와야 합니다. 마커에는 타임아웃 테스트가 출력하는 `k0: idle (waiting for a timeout)`와 `root: timeout tests pass`도 포함됩니다([ipc_KR.md](ipc_KR.md) 참고). 로그에 `k0: all tasks`로 시작하는 줄, `k0: FATAL`, `k0: PANIC`이 있으면 실패하므로 실행할 태스크도 대기 중인 타임아웃도 없는 상태에 이른 실행은 실패로 처리됩니다. 태스크 폴트 줄도 정확한 개수로 세므로([exceptions_KR.md](exceptions_KR.md) 참고), 정리된 뒤에도 계속 실행되는 태스크를 잡아냅니다.
+`tools/qemu-boot-test.sh`는 마커 `root: child exit test pass`, `root: tcb status tests pass`, `root: slice test yield pass`, `root: slice test block pass`, `root: preempt test pass`, `root: partition refusal pass`, `root: partition window pass`, `root: isolation tests pass`, `root: violation tests pass`, `root: teardown tests pass`, `root: revocation tests pass`, `root: partition sealed`, `root: sched tests pass`를 요구하고, 그 뒤에 타이머 틱이 적어도 하나 더 나와야 합니다. 마커에는 타임아웃 테스트가 출력하는 `k0: idle (waiting for a timeout)`와 `root: timeout tests pass`도 포함됩니다([ipc_KR.md](ipc_KR.md) 참고). 로그에 `k0: all tasks`로 시작하는 줄, `k0: FATAL`, `k0: PANIC`이 있으면 실패하므로 실행할 태스크도 대기 중인 타임아웃도 없는 상태에 이른 실행은 실패로 처리됩니다. 태스크 폴트 줄도 정확한 개수로 세므로([exceptions_KR.md](exceptions_KR.md) 참고), 정리된 뒤에도 계속 실행되는 태스크를 잡아냅니다.
 
 슬라이스 테스트는 바쁜 자식과 카운터를 쓰던 예전 테스트를 대신합니다. EL0에는 시계가 없으므로 시간이 아니라 실행 순서로 판정합니다. 태스크 넷을 시작합니다. CPU를 넘기는 태스크(첫 실행에서는 `YIELD`로, 두 번째 실행에서는 블록으로), 그 뒤에 영원히 도는 태스크, 처음 실행될 때 표시를 남기는 태스크, 도우미입니다. 루트 태스크는 한 틱짜리 타임아웃 대기에 들어갑니다. 도는 태스크가 처음 맞는 틱에 끊기면 표시 태스크가 실행되어, 루트 태스크가 깨기 전에 도는 태스크가 표시를 봅니다. 끊기지 않으면 루트 태스크가 먼저 깹니다. 테스트는 `root: slice test yield pass`, `root: slice test block pass`, 그다음 `root: preempt test pass`를 출력하고, 실패하면 `root: FAIL slice: a task that got the cpu by a yield was cut at its first tick`(또는 `by a block`)을 출력합니다. 한 번 실행에 약 2틱이 들므로, 예전 테스트가 약 1초였던 자리에 두 번의 실행이 부팅 테스트마다 약 4초를 더합니다.
 
@@ -373,6 +401,16 @@ EL0에서 받은 SError는 여전히 머신 전체를 정지시키며, `k0_arch:
 이는 한정된 모델(태스크 최대 6개)에서의 탐색이며 **증명이 아닙니다**. 규칙을 일부러 망가뜨린 아홉 가지는 각각 호스트 테스트를 적어도 하나 실패시킵니다. 커널 연결을 일부러 망가뜨리면 부팅 테스트는 예전 규칙, `YIELD`가 잘못된 진입 종류를 넘기는 경우, 블록이 잘못된 진입 종류를 넘기는 경우에서 실패합니다. 틱 자신의 전환이 `Between`을 넘기는 경우, 대기 루프가 틱을 틱이 아닌 것으로 다루는 경우, `handoff`의 잘못된 진입 종류는 부팅 테스트가 잡지 못합니다. 이런 실수는 태스크의 몫이 아니라 끊기기 전까지 실행하는 시간을 바꿉니다. 시간 분할 변경 뒤로는 커널이 이런 실수를 할 수 없습니다. 커널은 사건의 이름만 알리고, 진입 종류는 `Core`가 고르기 때문입니다. 이 실수들은 이제 일어날 수 있는 곳인 `k0-part`의 호스트 테스트에서 다룹니다.
 
 슬라이스 규칙을 넣은 상태로 QEMU에서 측정하니, 주기의 90 %에서 양보하는 공격 태스크 곁에서 다른 태스크가 CPU의 53.8 %부터 54.9 %를 가졌습니다(세 번 실행). 태스크 셋일 때는 어느 태스크도 29.7 % 아래로 내려가지 않았습니다. 양보 대신 틱 직전에 타임아웃 대기를 시작하는 공격 태스크 곁에서는 다른 태스크가 56.5 %를 가졌습니다. 모든 실행은 QEMU(TCG와 HVF)에서 했고 하드웨어에서는 실행하지 않았으며, 양보 지점은 공격 태스크를 위해 정했으므로 공격 태스크가 스스로 그 지점을 찾는 데 무엇이 필요한지는 측정하지 않았습니다.
+
+### 부팅 때의 상태 테스트
+
+`sys_tcb_status`는 커널 바이너리에 있고, 커널 바이너리에는 호스트 테스트가 없습니다. `k0-abi`의 호스트 테스트 하나는 세 결과 값이 서로 다르고 음수가 아니라는 것만 확인합니다. 호출 자체는 부팅할 때마다 루트 태스크가 확인합니다. 확인은 다른 자가 테스트에 이미 그 상태의 태스크가 있는 자리에 들어 있고, `root: tcb status tests pass` 줄은 `root: fault isolation tests pass` 뒤에 나옵니다. 일부 확인은 그 뒤의 테스트에서 실행됩니다. 확인하는 것은 다음과 같습니다.
+
+- **거부**: 슬롯 0, 범위 밖의 슬롯 번호, 빈 슬롯은 `BAD_SLOT`입니다. `Console` 케이퍼빌리티와 `Frame` 케이퍼빌리티는 `BAD_CAP`입니다.
+- **시작 전**: 한 번도 구성되지 않은 TCB, 같은 TCB에 `TCB_CONFIGURE`가 거부된 뒤, 구성됐지만 아직 재개되지 않은 TCB입니다.
+- **살아 있음**: 루트 태스크 자신, `TCB_RESUME` 직후의 태스크, `RECV`에서 기다리는 태스크, 응답을 기다리는 태스크입니다.
+- **끝남**: `EXIT` 뒤의 태스크(두 번 묻고 답이 같음), 종료한 서버, 데이터 abort 뒤와 FP/SIMD 사용 뒤와 알 수 없는 시스템 콜 뒤의 태스크, CNode가 회수된 태스크, 주소 공간이 삭제된 태스크, 한 번도 실행되지 않고 정리된 태스크입니다.
+- **삭제됨**: `Tcb` 케이퍼빌리티에 `CAP_DELETE`를 한 뒤의 답은 `BAD_SLOT`입니다.
 
 ### 시간 분할 스케줄러의 호스트 테스트
 
@@ -390,7 +428,7 @@ EL0에서 받은 SError는 여전히 머신 전체를 정지시키며, `k0_arch:
 - **시계 산술**(9개): 따로 작성한 기준과 비교한 틱 번호, 설정한 시각의 직전과 바로 그 시각, 카운터 범위의 끝 근처 값, 주기 0, 그리고 틱 번호가 뒤로 가거나 되풀이되지 않는다는 것을 확인합니다.
 - **Lean 모델의 기록된 결과**(3개): [증명한 것](#증명한-것)을 참고하세요.
 
-`k0-cap`에는 호스트 테스트가 54개 있습니다. 그 가운데 둘이 `PartCtl`에 관한 것입니다. 마스크와 배지가 무엇이든 복사본을 만들 수 없다는 것, 그리고 다른 값이 함께 든 `PartCtl` 워드는 디코드되지 않는다는 것입니다.
+`k0-cap`에는 호스트 테스트가 71개 있습니다. 그 가운데 둘이 `PartCtl`에 관한 것입니다. 마스크와 배지가 무엇이든 복사본을 만들 수 없다는 것, 그리고 다른 값이 함께 든 `PartCtl` 워드는 디코드되지 않는다는 것입니다.
 
 `k0-sched`, `k0-ipc`, 커널 바이너리에는 호스트 테스트가 없습니다. 이들이 `Core`에 더하는 것(큐, 기한 목록, 타이머 호출)은 부팅 테스트와 리뷰로 확인합니다.
 
@@ -451,4 +489,5 @@ EL0에서 받은 SError는 여전히 머신 전체를 정지시키며, `k0_arch:
 - **블록된 태스크**: IPC 상대가 동작하거나, 기한이 지나거나, 엔드포인트가 삭제되면 깨어납니다.
 - **죽은 TCB**: 정리가 회수하지 않습니다. 프레임은 케이퍼빌리티를 삭제하거나 untyped를 회수한 뒤 다시 retype할 때만 재사용됩니다.
 - **주소 공간 식별자**: 하드웨어 주소 공간 식별자를 사용하지 않으므로 주소 공간 사이의 전환마다 TLB 전체를 비웁니다.
-- **죽은 태스크**: 다시 시작할 수 없습니다. 새 태스크에는 새 TCB가 필요합니다.
+- **죽은 태스크**: 다시 시작할 수 없습니다. 새 태스크에는 새 TCB가 필요합니다. 터미널 이미지의 감독자가 하는 일이 바로 이것입니다. 끝난 서비스에서 남은 것을 제거하고 같은 메모리와 같은 슬롯에 새 태스크를 만듭니다([terminal_KR.md](terminal_KR.md#감독) 참고).
+- **태스크가 끝나도 알림이 없음**: 커널은 어떤 태스크가 끝났다는 것을 다른 태스크에 알리지 않습니다. `Tcb` 케이퍼빌리티를 가진 쪽이 `TCB_STATUS`로 물을 수 있으므로 감독자는 폴을 해야 합니다. 이유는 알 수 없고, 끝나지 않은 채 멈춰 있는 태스크는 `ALIVE`로 보입니다.

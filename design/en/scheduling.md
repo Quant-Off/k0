@@ -21,7 +21,7 @@ The code is in the following places:
 - `crates/k0-sched/src/lib.rs` (the queues and the installed task, around `Core`)
 - the timer in `crates/k0-arch/src/irq.rs`
 - `teardown` in `crates/k0-ipc/src/lib.rs`
-- `sys_tcb_configure`, `sys_tcb_resume`, `sys_part_set_table`, `sys_part_set_domain`, `k0_preempt`, `k0_leave`, `wait_for_work`, `kill_current` and `finish` in `kernel/src/syscall.rs`
+- `sys_tcb_configure`, `sys_tcb_resume`, `sys_tcb_status`, `sys_part_set_table`, `sys_part_set_domain`, `k0_preempt`, `k0_leave`, `wait_for_work`, `kill_current` and `finish` in `kernel/src/syscall.rs`
 
 The note describes the current `main` branch (unreleased).
 
@@ -319,6 +319,33 @@ The running task is the one case teardown does not finish. The system call handl
 
 A dead task's frame is not freed by teardown. It stays a `Dead` TCB, and `TCB_CONFIGURE` and `TCB_RESUME` refuse it, so a dead task is never restarted. The memory is reusable once the TCB's original capability is deleted, or the untyped it came from is revoked, and the untyped is then retyped, which zeroes the frame again. A task that merely exited keeps its two bound capabilities until then.
 
+## Asking whether a task ended
+
+`TCB_STATUS` is system call 20. It tells the holder of a `Tcb` capability whether the task has been started and whether it has ended. `x0` is the slot of the `Tcb` capability in the caller's CNode. The result comes back in `x0`, and it follows from the task's state alone, as in the following table.
+
+| Result | Value | Task state |
+| --- | --- | --- |
+| `NOT_STARTED` | 0 | `Inactive` or `Stopped`: not configured, or configured and never resumed |
+| `ALIVE` | 1 | `Ready`, `Running`, or any of the blocked states (`BlockedSend`, `BlockedRecv`, `BlockedCall`, `BlockedReply`, `BlockedConsole`) |
+| `ENDED` | 2 | `Dead`: the task exited, faulted, made an unknown system call or was torn down |
+
+A negative result is an error. `BAD_SLOT` means that the slot number is 0, out of range, or that the slot is empty. `BAD_CAP` means that the slot holds another kind of capability. Every other system call returns 0 on success, so this is the only one whose successful result in `x0` can be something else. The values are in the module `tcb_status` of `crates/k0-abi/src/lib.rs`.
+
+The call has the following properties:
+
+- **It changes nothing**: it reads the state field of the TCB and writes nothing. A call that succeeds and a call that is refused both leave the slots, the TCB, the queues and the scheduler as they were.
+- **No reason**: it does not say why a task ended. The exit code and the way a task ends are chosen by that task, so the kernel does not offer them as a basis for a decision. It does not tell the blocked states apart either.
+- **A task that never ran**: a task that was torn down before it first ran is `ENDED` as well.
+- **The answer is final**: `Dead` is a final state, because teardown returns at once on a `Dead` task, `TCB_CONFIGURE` takes only `Inactive` and `TCB_RESUME` takes only `Stopped`. A holder that asks from time to time therefore cannot miss the end of a task. The answer stays `ENDED` while the `Tcb` capability exists. Once that capability is deleted, the slot is empty and the answer is `BAD_SLOT`.
+- **Who may ask**: `Tcb` capabilities carry no rights, so every holder of one may ask. A task may ask about itself and gets `ALIVE`.
+- **Only when asked**: the kernel sends nothing when a task ends. There is no notification, and a fault is not delivered to a handler task (see [exceptions.md](exceptions.md)). A holder that wants to know has to ask, and ask again.
+- **In every image**: the call needs no feature.
+
+> [!NOTE]
+> The kernel tells nobody by itself that a task ended. A holder of the `Tcb` capability has to ask, and it learns neither the reason nor anything about a task that hangs without ending.
+
+The root task of a terminal image uses this call to supervise the terminal and the vault (see [terminal.md](terminal.md#supervision)).
+
 ## When there is nothing left to run
 
 The kernel no longer parks the core when no task can run. `wait_for_work` in `kernel/src/syscall.rs` takes over in three cases: the current task blocked and its domain has no ready task, the current task died and its domain has no ready task, and a tick cut the running task at the end of its window and the incoming domain has no ready task. In the third case the cut task is parked `Ready` in its own queue, and nothing returns to EL0 until the scheduler installs a task. The loop works as follows:
@@ -332,7 +359,7 @@ Timer ticks keep being counted and handled while the kernel waits. Unless a tabl
 - `k0: idle (waiting for a timeout)`: at least one waiter has a deadline.
 - `k0: all tasks stopped (none ready, no timeout pending)`: no waiter has a deadline and no task waits for console input. Nothing can wake a task in that state today, because there are no notification objects and no device interrupts for tasks other than console input, so the machine stays idle.
 
-When the only thing left to wait for is console input (an image with `console-input`), the kernel prints nothing: that is the normal state of a terminal image.
+When the only thing left to wait for is console input (an image with `console-input`), the kernel prints nothing. A terminal image in service is quiet for another reason: its root task waits with a timeout between two polls of the supervisor (see [terminal.md](terminal.md#supervision)), so there is a timed waiter, and the first line was already printed once during the self-tests.
 
 While a table that names a domain other than the root domain is set or pending, waiting in an empty window is normal, so the first line is not printed. The second line is still printed, once, when no domain has a ready task, no domain has a timed waiter and no task waits for console input. A ready task of a domain that no table names counts as ready in this check, although it will never run.
 
@@ -347,13 +374,14 @@ The system call paths and the kernel side of the scheduler (`k0-sched`, `k0-ipc`
 
 - create a task that counts to a target and exits, and wait for it,
 - refuse to resume an unconfigured task, refuse to resume a task twice, and refuse to resume a dead task,
+- ask `TCB_STATUS` about a task in each state it can show (see [The status test at boot](#the-status-test-at-boot)),
 - run the slice test (`userspace/root-task/src/timeslice.rs`), which shows that a task which never yields is still preempted by the timer and that a task which got the CPU by a yield or by a block is not cut at its first tick,
 - run the partition test (`userspace/root-task/src/partition.rs`, see [The partition test at boot](#the-partition-test-at-boot)),
 - confirm that thread pointer registers do not leak between tasks,
 - build confined tasks that have their own CNode and their own address space, and check that the root task's slot numbers mean nothing there, and
 - delete a task in each state (inactive, stopped, ready, blocked in send, receive and call, waiting for a reply, holding a reply right, and at the head, middle and tail of an endpoint queue), delete endpoints with tasks queued, kill a task by revoking its CNode or deleting its address space, and have a task delete its own TCB and revoke the untyped it was carved from.
 
-`tools/qemu-boot-test.sh` requires the markers `root: child exit test pass`, `root: slice test yield pass`, `root: slice test block pass`, `root: preempt test pass`, `root: partition refusal pass`, `root: partition window pass`, `root: isolation tests pass`, `root: violation tests pass`, `root: teardown tests pass`, `root: revocation tests pass`, `root: partition sealed` and `root: sched tests pass`, followed by at least one more timer tick. The markers also include `k0: idle (waiting for a timeout)` and `root: timeout tests pass`, which come from the timeout tests (see [ipc.md](ipc.md)). It fails if the log contains a line that starts with `k0: all tasks`, `k0: FATAL` or `k0: PANIC`, so a run in which the kernel ends up with nothing to run and no timeout pending fails. It also counts task fault lines exactly (see [exceptions.md](exceptions.md)), which catches a task that keeps running after its teardown.
+`tools/qemu-boot-test.sh` requires the markers `root: child exit test pass`, `root: tcb status tests pass`, `root: slice test yield pass`, `root: slice test block pass`, `root: preempt test pass`, `root: partition refusal pass`, `root: partition window pass`, `root: isolation tests pass`, `root: violation tests pass`, `root: teardown tests pass`, `root: revocation tests pass`, `root: partition sealed` and `root: sched tests pass`, followed by at least one more timer tick. The markers also include `k0: idle (waiting for a timeout)` and `root: timeout tests pass`, which come from the timeout tests (see [ipc.md](ipc.md)). It fails if the log contains a line that starts with `k0: all tasks`, `k0: FATAL` or `k0: PANIC`, so a run in which the kernel ends up with nothing to run and no timeout pending fails. It also counts task fault lines exactly (see [exceptions.md](exceptions.md)), which catches a task that keeps running after its teardown.
 
 The slice test replaces the old test with a busy child and a counter. EL0 has no clock, so it judges by order of execution, not by time. It starts four tasks: one that hands the CPU over (by `YIELD` in the first run, by blocking in the second), one that then spins for ever, one that leaves a mark the first time it runs, and a helper. The root task goes into a timed wait of one tick. If the spinning task is cut at its first tick, the marker task runs and the spinner sees the mark before the root task wakes. If it is not cut, the root task wakes first. The test logs `root: slice test yield pass`, `root: slice test block pass` and then `root: preempt test pass`, and on failure `root: FAIL slice: a task that got the cpu by a yield was cut at its first tick` (or `by a block`). Each run takes about 2 ticks, so the two runs add about 4 seconds to every boot test where the old test took about 1.
 
@@ -367,6 +395,16 @@ The rule itself is tested on the host in the crate `k0-slice` (9 tests, run by `
 This is a search in a bounded model (up to 6 tasks), **not a proof**. Each of nine deliberate breaks of the rule fails at least one host test. With the kernel connection broken on purpose, the boot test fails for the old rule, for `YIELD` passing the wrong entry kind and for blocking passing the wrong entry kind. The boot test would not see the tick's own switch passing `Between`, the wait loop treating a tick as no tick, or the wrong entry kind at `handoff`. Those mistakes change how long a task runs before it is cut, not its share. Since the time partition change the kernel cannot make them any more, because it names an event and `Core` chooses the entry kind. They are covered where they can now be made, in the host tests of `k0-part`.
 
 With the slice rule in QEMU, an attacker that yields at 90 % of the period left the other task 53.8 % to 54.9 % of the CPU (three runs). With three tasks no task was below 29.7 %. With an attacker that starts a timed wait just before the tick instead of yielding, the other task had 56.5 %. Everything ran in QEMU (TCG and HVF), nothing ran on hardware, and the yield point was set for the attacker, so what an attacker needs to find it by itself was not measured.
+
+### The status test at boot
+
+`sys_tcb_status` is in the kernel binary, which has no host tests. A host test of `k0-abi` checks only that the three result values are distinct and never negative. The call itself is checked by the root task at every boot. The checks sit where the other self-tests already have a task in the state in question, and the line `root: tcb status tests pass` follows `root: fault isolation tests pass`. Some of the checks run in later tests. They cover the following:
+
+- **Refusals**: slot 0, a slot number out of range and an empty slot give `BAD_SLOT`. A `Console` capability and a `Frame` capability give `BAD_CAP`.
+- **Not started**: a TCB that was never configured, the same TCB after a refused `TCB_CONFIGURE`, and a TCB that is configured and not yet resumed.
+- **Alive**: the root task itself, a task right after `TCB_RESUME`, a task that waits in `RECV` and a task that waits for a reply.
+- **Ended**: a task after `EXIT` (asked twice, with the same answer), a server that exited, a task after a data abort, after an FP/SIMD trap and after an unknown system call, a task whose CNode was revoked, a task whose address space was deleted, and a task that was torn down before it ever ran.
+- **Deleted**: after `CAP_DELETE` of the `Tcb` capability the answer is `BAD_SLOT`.
 
 ### Host tests of the partition scheduler
 
@@ -384,7 +422,7 @@ The crate `k0-part` has 36 host tests, run by `tools/host-test.sh`.
 - **The clock arithmetic** (9 tests): the tick number against a separately written reference, the instants just before and at the armed instant, values near the end of the counter range, a period of zero, and that the tick number never goes back or repeats.
 - **The recorded results of the Lean model** (3 tests): see [What is proved](#what-is-proved).
 
-`k0-cap` has 54 host tests. Two of them are about `PartCtl`: no copy of it can be made whatever the mask and the badge, and a `PartCtl` word that carries anything else does not decode.
+`k0-cap` has 71 host tests. Two of them are about `PartCtl`: no copy of it can be made whatever the mask and the badge, and a `PartCtl` word that carries anything else does not decode.
 
 `k0-sched`, `k0-ipc` and the kernel binary have no host tests. What they add to `Core` (the queues, the timed lists, the calls into the timer) is covered by the boot test and by review.
 
@@ -438,4 +476,5 @@ The link between the model and the code is a test, not a proof. The host test `c
 - **Blocked tasks**: a blocked task wakes when its IPC partner acts, when its deadline passes, or when the endpoint is deleted.
 - **Dead TCB**: it is not reclaimed by teardown. Its frame becomes reusable only when its capability is deleted or its untyped is revoked and retyped.
 - **Address space identifiers**: there are no hardware address space identifiers, so every switch between address spaces flushes the whole TLB.
-- **Dead task**: it cannot be restarted. A new task needs a new TCB.
+- **Dead task**: it cannot be restarted. A new task needs a new TCB. The supervisor of a terminal image does exactly that: it removes what is left of an ended service and builds a new task in the same memory and the same slots (see [terminal.md](terminal.md#supervision)).
+- **No notice when a task ends**: the kernel tells no task that another task ended. The holder of the `Tcb` capability can ask with `TCB_STATUS`, so a supervisor has to poll. It learns no reason, and a task that hangs without ending looks `ALIVE`.

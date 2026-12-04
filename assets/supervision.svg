@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 440" width="960" height="440" role="img" aria-labelledby="title desc">
+  <title id="title">Supervision of the terminal and the vault</title>
+  <desc id="desc">The root task asks the kernel with TCB_STATUS at every second tick whether the terminal task and the vault task ended. Each service has a seat: a slab of 16 granules and a fixed range of root CNode slots. When a task has ended, the root task revokes the slab, erases the slab if it is the vault, waits at least 2, 8 and 32 ticks before restart 1, 2 and 3, and builds the service again in the same slab and the same slots. A vault that is built again has no seed and no key. After 3 restarts per boot a service stays down, and when the terminal stays down the vault is stopped and erased.</desc>
+  <style>
+    .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.5; }
+    .kernel { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+    .user { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+    .ext { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+    .warn { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+    .t { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', 'Noto Sans CJK KR', sans-serif; font-size: 15px; fill: #1f2328; }
+    .h { font-weight: 600; font-size: 16px; }
+    .s { font-size: 13px; fill: #57606a; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 14px; fill: #1f2328; }
+    .line { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .off { stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 5 5; fill: none; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="959" height="439" rx="10"/>
+
+  <rect class="user" x="30" y="40" width="230" height="130" rx="8"/>
+  <text class="t h" x="145" y="72" text-anchor="middle">Root task (trusted)</text>
+  <text class="t s" x="145" y="98" text-anchor="middle">polls at every second tick</text>
+  <text class="t s" x="145" y="120" text-anchor="middle">waits only on its own endpoint</text>
+  <text class="t s" x="145" y="142" text-anchor="middle">nothing supervises it</text>
+
+  <line class="line" x1="262" y1="105" x2="398" y2="105" marker-end="url(#arrow)"/>
+  <text class="m" x="330" y="94" text-anchor="middle">TCB_STATUS</text>
+  <text class="t s" x="330" y="126" text-anchor="middle">one call per service</text>
+
+  <rect class="kernel" x="400" y="40" width="200" height="130" rx="8"/>
+  <text class="t h" x="500" y="72" text-anchor="middle">Kernel (EL1)</text>
+  <text class="t s" x="500" y="98" text-anchor="middle">answers ALIVE or ENDED</text>
+  <text class="t s" x="500" y="120" text-anchor="middle">gives no reason</text>
+  <text class="t s" x="500" y="142" text-anchor="middle">tells nobody by itself</text>
+
+  <line class="off" x1="602" y1="105" x2="658" y2="105"/>
+
+  <rect class="box" x="660" y="40" width="270" height="60" rx="8"/>
+  <text class="t h" x="795" y="65" text-anchor="middle">Terminal seat</text>
+  <text class="t s" x="795" y="86" text-anchor="middle">slab of 16 granules, fixed slots</text>
+  <rect class="box" x="660" y="110" width="270" height="60" rx="8"/>
+  <text class="t h" x="795" y="135" text-anchor="middle">Vault seat</text>
+  <text class="t s" x="795" y="156" text-anchor="middle">slab of 16 granules, fixed slots</text>
+
+  <line class="line" x1="130" y1="172" x2="130" y2="238" marker-end="url(#arrow)"/>
+  <text class="t s" x="144" y="210">a task is ENDED</text>
+
+  <rect class="user" x="30" y="240" width="200" height="100" rx="8"/>
+  <text class="t h" x="130" y="268" text-anchor="middle">1. Retire</text>
+  <text class="t s" x="130" y="292" text-anchor="middle">CAP_REVOKE on the slab</text>
+  <text class="t s" x="130" y="312" text-anchor="middle">removes the task, its CNode</text>
+  <text class="t s" x="130" y="330" text-anchor="middle">and its address space</text>
+  <line class="line" x1="232" y1="290" x2="254" y2="290" marker-end="url(#arrow)"/>
+
+  <rect class="user" x="256" y="240" width="200" height="100" rx="8"/>
+  <text class="t h" x="356" y="268" text-anchor="middle">2. Erase</text>
+  <text class="t s" x="356" y="292" text-anchor="middle">only for the vault</text>
+  <text class="t s" x="356" y="312" text-anchor="middle">RETYPE all 16 granules</text>
+  <text class="t s" x="356" y="330" text-anchor="middle">as frames, then revoke</text>
+  <line class="line" x1="458" y1="290" x2="480" y2="290" marker-end="url(#arrow)"/>
+
+  <rect class="user" x="482" y="240" width="200" height="100" rx="8"/>
+  <text class="t h" x="582" y="268" text-anchor="middle">3. Wait</text>
+  <text class="t s" x="582" y="292" text-anchor="middle">at least 2, 8 and 32 ticks</text>
+  <text class="t s" x="582" y="312" text-anchor="middle">before restart 1, 2 and 3</text>
+  <line class="line" x1="684" y1="290" x2="706" y2="290" marker-end="url(#arrow)"/>
+
+  <rect class="user" x="708" y="240" width="222" height="100" rx="8"/>
+  <text class="t h" x="819" y="268" text-anchor="middle">4. Rebuild</text>
+  <text class="t s" x="819" y="292" text-anchor="middle">same slab and same slots</text>
+  <text class="t s" x="819" y="312" text-anchor="middle">a new vault has no key</text>
+
+  <rect class="warn" x="30" y="364" width="900" height="52" rx="8"/>
+  <text class="t s" x="480" y="386" text-anchor="middle">After 3 restarts per boot a service stays down until the next boot.</text>
+  <text class="t s" x="480" y="405" text-anchor="middle">When the terminal stays down, the vault is stopped and erased as well.</text>
+</svg>
