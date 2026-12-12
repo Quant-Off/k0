@@ -1,0 +1,81 @@
+version = 1
+
+# 감독 한도: 부팅당 3번, 1, 4, 16폴 뒤에 다시 띄움
+[supervise]
+backoff_polls = [1, 4, 16]
+period_ticks = 2
+poll_wait_ticks = 1
+vault_follows_terminal = true
+
+# 볼트 엔드포인트. 루트는 관리자 배지 사본을 직접 만듦
+[[shared]]
+name = "vault-ep"
+kind = "endpoint"
+when = "vault"
+root_badges = [0xAD_0000_0000_0000]
+
+# 운영자 응답 프레임. 볼트가 쓰고 터미널이 읽음
+[[shared]]
+name = "op-resp"
+kind = "frame"
+when = "vault"
+wipe_after = "vault"
+wipe_va = 0x201E_4000
+
+# 관리자 요청 프레임. 루트가 쓰고 볼트가 읽음
+[[shared]]
+name = "admin-req"
+kind = "frame"
+when = "vault"
+root_va = 0x201E_0000
+
+[[service]]
+name = "terminal"
+role = "terminal"
+slab_granules = 16
+stack_va = 0x52_0000
+stack_size = 0x8000
+erase_on_retire = false
+
+[[service.grant]]
+slot = 1
+from = "console"
+rights = "RW"
+
+[[service.grant]]
+slot = 2
+from = "vault-ep"
+rights = "W"
+badge = 0x0E_0000_0000_0000
+when = "vault"
+
+[[service.map]]
+frame = "op-resp"
+va = 0x5C_0000
+access = "ro"
+when = "vault"
+
+[[service]]
+name = "vault"
+role = "vault"
+when = "vault"
+slab_granules = 16
+stack_va = 0x52_0000
+stack_size = 0x8000
+erase_on_retire = true
+reseed_on_restart = false
+
+[[service.grant]]
+slot = 1
+from = "vault-ep"
+rights = "R"
+
+[[service.map]]
+frame = "admin-req"
+va = 0x54_0000
+access = "ro"
+
+[[service.map]]
+frame = "op-resp"
+va = 0x59_0000
+access = "rw"

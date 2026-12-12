@@ -40,34 +40,93 @@
 //! 서비스를 시작한 뒤에 감독의 한 단계가 실패하면 루트 태스크는 볼트의 슬랩을
 //! 지우기를 시도한 뒤 끝납니다. 감독자 없이 키가 메모리에 남지 않게 하려는
 //! 것입니다.
+//!
+//! 배선(어느 서비스에 무엇을 어느 슬롯과 VA에 주는지, 슬랩 크기, 감독 한도)은
+//! `system.toml`에 적고 빌드 때 데이터뿐인 계획 표로 만듭니다. 표는 격리된
+//! 태스크의 주소 공간에 매핑되지 않는 루트의 `.data`에 두고, 부팅 때 실제
+//! 그래뉼로 다시 확인한 뒤 손으로 쓴 해석기(`k0-plan`)가 표대로 오브젝트를
+//! 만들고 케이퍼빌리티를 나눠 줍니다. 진입점, 감독, 소거, 자가 시험은 이
+//! 모듈에 손으로 씁니다. 태스크 코드가 컴파일 때 쓰는 슬롯과 VA는 표의 이름
+//! 붙은 상수와 같아야 하고, 어긋나면 빌드가 실패합니다.
 
 use core::sync::atomic::Ordering;
 
 use k0_abi::console::{FLUSH, NONBLOCK};
-use k0_sup::{Host, Id, Limits, Line, State, Supervisor, Why, LIMITS};
+use k0_plan::{Host as PlanHost, Objects, Role};
+use k0_sup::{Host, Id, Limits, Line, State, Supervisor, Why};
 use k0_term::Term;
 
 use super::{
     alloc_slot, cap_copy, cap_delete, cap_revoke, check, console_read, err, ipc, make_aspace, map_into, obj,
-    perm, put_str, putc, recv, retype, rights, slot, sys1, syscall, tcb_configure, tcb_resume, tcb_state,
-    tcb_status, untyped_split, yield_now, Boot, NEXT_SLOT,
+    perm, put_str, putc, recv, retype, retype_at, rights, slot, sys1, syscall, tcb_configure, tcb_resume,
+    tcb_state, tcb_status, untyped_split, yield_now, Boot, NEXT_SLOT,
 };
 
-/// 서비스 태스크의 스택(각자의 주소 공간에서 같은 VA)
+/// 터미널 태스크의 스택(계획 표의 값과 같아야 함)
 const STACK_BASE: u64 = 0x52_0000;
 const STACK_SIZE: u64 = 0x8000;
 /// 터미널 CNode에서 Console이 드는 슬롯
 const CON: u64 = 1;
-/// 서비스 하나의 슬랩(그래뉼 수). 주소 공간과 테이블 셋, 스택, CNode, TCB가
-/// 여기서 나옴(4 KiB 그래뉼에서 14, 16 KiB에서 8)
-const SLAB_GRANULES: u64 = 16;
-/// 부팅 자가 시험이 쓰는 한도: 기다림 없이 한 번만 다시 띄움
-const TEST_LIMITS: Limits = Limits {
-    backoff: &[0],
-    period: LIMITS.period,
-};
 /// 태스크가 끝나기를 기다리며 양보하는 횟수의 상한
 const END_YIELDS: u64 = 200_000;
+
+/// 빌드 스크립트가 system.toml에서 만든 계획 표와 이름 붙은 상수입니다.
+// 생성된 상수 가운데 아래 단언에 쓰지 않는 것도 있음
+#[allow(dead_code)]
+mod plan {
+    include!(concat!(env!("OUT_DIR"), "/k0_plan.rs"));
+}
+
+/// 루트가 읽는 계획 표입니다. 격리된 태스크의 주소 공간에는 이미지의 텍스트와
+/// 읽기 전용 데이터만 매핑되므로 그 태스크들은 이 표를 읽지 못합니다.
+// SAFETY: 섹션 이름만 정하며 static은 포인터가 없는 데이터뿐임. user.ld가
+//         .data.*를 쓰기 가능한 세그먼트에 넣고, start가 부팅 때마다 그 자리를 확인함
+#[unsafe(link_section = ".data.k0_plan")]
+static PLAN: k0_plan::Plan = plan::PLAN;
+
+/// 계획 표를 읽는 함수입니다.
+///
+/// 참조를 불투명하게 넘겨, 최적화가 표의 값을 텍스트에 상수로 접어 넣지 않고
+/// 언제나 `.data`의 표에서 읽게 합니다.
+fn plan() -> &'static k0_plan::Plan {
+    core::hint::black_box(&PLAN)
+}
+
+/// 계획 표의 서비스 하나를 주는 함수입니다.
+fn service(svc: usize) -> &'static k0_plan::Service {
+    plan().services.as_slice().get(svc).unwrap_or_else(|| super::fail("plan service"))
+}
+
+// 표의 값과 태스크 코드가 컴파일 때 쓰는 상수가 어긋나면 빌드가 실패함
+const _: () = assert!(plan::TERMINAL_GRANT_CONSOLE_SLOT == CON);
+const _: () = assert!(plan::TERMINAL_STACK_VA == STACK_BASE);
+const _: () = assert!(plan::TERMINAL_STACK_SIZE == STACK_SIZE);
+#[cfg(feature = "vault")]
+const _: () = {
+    use super::oracle;
+    use k0_vault::proto;
+
+    assert!(plan::TERMINAL_GRANT_VAULT_EP_SLOT == port::VAULT as u64);
+    assert!(plan::TERMINAL_GRANT_VAULT_EP_BADGE == proto::OPERATOR_BADGE);
+    assert!(plan::TERMINAL_MAP_OP_RESP_VA == port::RESP);
+    // 볼트는 자기 CNode의 1번 슬롯에서 받음(oracle::vault_entry의 recv)
+    assert!(plan::VAULT_GRANT_VAULT_EP_SLOT == 1);
+    assert!(plan::VAULT_MAP_ADMIN_REQ_VA == oracle::VAULT_REQ);
+    assert!(plan::VAULT_MAP_OP_RESP_VA == oracle::VAULT_RESP + proto::OPERATOR_FRAME * oracle::FRAME_STEP);
+    assert!(plan::VAULT_STACK_VA == oracle::STACK_BASE);
+    assert!(plan::VAULT_STACK_SIZE == oracle::STACK_SIZE);
+    assert!(plan::VAULT_EP_ROOT_BADGE_0 == proto::ADMIN_BADGE);
+    assert!(plan::ADMIN_REQ_ROOT_VA == place::ROOT_REQ);
+    assert!(plan::OP_RESP_WIPE_VA == place::ROOT_RESP);
+};
+
+/// 부팅 자가 시험이 쓰는 한도를 주는 함수입니다. 기다림 없이 한 번만 다시 띄웁니다.
+fn test_limits() -> Limits {
+    Limits {
+        backoff: &[0],
+        period: plan().supervise.period_ticks,
+    }
+}
 
 fn say(text: &str) {
     for b in text.bytes() {
@@ -292,35 +351,81 @@ extern "C" fn hostile_entry(mode: u64) -> ! {
     exit(1)
 }
 
-/// 주소 공간 하나와 그 안의 스택을 만드는 함수입니다. 주소 공간 슬롯을 줍니다.
-fn make_space(ut: u64, b: &Boot) -> i64 {
-    let (aspace, _) = make_aspace(ut, b);
-    let mut va = STACK_BASE;
-    while va < STACK_BASE + STACK_SIZE {
-        let f = retype(ut, obj::FRAME);
-        check("service stack", f > 0 && map_into(f, va, perm::RW, aspace) == 0);
-        va += b.frame_size;
-    }
-    aspace
+/// 해석기가 시키는 일을 루트의 시스템 콜로 하는 구조체입니다.
+///
+/// 태스크의 진입점과 인자는 표가 아니라 여기서 정합니다. 표는 손으로 쓴
+/// 진입점 가운데 하나를 고를 뿐 코드를 가리키지 못합니다.
+struct Calls<'a> {
+    b: &'a Boot,
+    entry: u64,
+    arg: u64,
 }
 
-/// 태스크 하나를 만들어 구성까지만 해 두는 함수입니다. (TCB 슬롯, CNode 슬롯)을
-/// 줍니다. 재개는 부른 쪽이 빌드의 마지막 단계로 합니다.
-///
-/// # Arguments
-/// `caps` - 태스크의 CNode 1번 슬롯부터 차례로 넣을 (원본, 남길 권한, 배지)
-fn task(ut: u64, aspace: i64, entry: u64, arg: u64, caps: &[(i64, u64, u64)]) -> (i64, i64) {
-    let cnode = retype(ut, obj::CNODE);
-    check("service cnode", cnode > 0);
-    for (i, &(src, mask, badge)) in caps.iter().enumerate() {
-        check("service grant", cap_copy(src, cnode, 1 + i as u64, mask, badge) == 0);
+impl<'a> Calls<'a> {
+    /// 태스크를 구성하지 않는 일(공유 오브젝트, 회수)에 쓰는 것을 만드는 함수입니다.
+    fn new(b: &'a Boot) -> Self {
+        Calls { b, entry: 0, arg: 0 }
     }
-    let tcb = retype(ut, obj::TCB);
-    check(
-        "service task",
-        tcb > 0 && tcb_configure(tcb, entry, STACK_BASE + STACK_SIZE, aspace, cnode, arg) == 0,
-    );
-    (tcb, cnode)
+}
+
+impl PlanHost for Calls<'_> {
+    fn retype(&mut self, ut: u64, kind: u64) -> i64 {
+        retype(ut, kind)
+    }
+
+    fn copy_here(&mut self, src: i64, mask: u64, badge: u64) -> i64 {
+        super::copy_here(src, mask, badge)
+    }
+
+    fn alloc_slot(&mut self) -> u64 {
+        alloc_slot()
+    }
+
+    fn map_root(&mut self, cap: i64, va: u64) -> i64 {
+        super::map(cap, va, perm::RW)
+    }
+
+    /// 주소 공간 하나와 그 안의 스택을 슬랩에서 만드는 함수입니다.
+    fn space(&mut self, slab: u64, stack_va: u64, stack_size: u64) -> i64 {
+        let (aspace, _) = make_aspace(slab, self.b);
+        let mut va = stack_va;
+        while va < stack_va + stack_size {
+            let f = retype(slab, obj::FRAME);
+            check("service stack", f > 0 && map_into(f, va, perm::RW, aspace) == 0);
+            va += self.b.frame_size;
+        }
+        aspace
+    }
+
+    fn map_into(&mut self, cap: i64, va: u64, p: u64, aspace: i64) -> i64 {
+        map_into(cap, va, p, aspace)
+    }
+
+    fn cap_copy(&mut self, src: i64, cnode: i64, index: u64, mask: u64, badge: u64) -> i64 {
+        cap_copy(src, cnode, index, mask, badge)
+    }
+
+    fn configure(&mut self, tcb: i64, stack_top: u64, aspace: i64, cnode: i64) -> i64 {
+        tcb_configure(tcb, self.entry, stack_top, aspace, cnode, self.arg)
+    }
+
+    fn unmap(&mut self, cap: i64) -> i64 {
+        super::unmap(cap)
+    }
+
+    /// 프레임 하나를 루트에 잠깐 매핑해 지우는 함수입니다. 운영자 응답 프레임처럼
+    /// 슬랩 밖에 있어 소거가 닿지 않는 것에 씁니다.
+    fn wipe(&mut self, cap: i64, va: u64) -> bool {
+        if super::map(cap, va, perm::RW) != 0 {
+            return false;
+        }
+        for i in 0..(self.b.frame_size / 8) as usize {
+            // SAFETY: 방금 이 VA에 프레임 하나를 쓰기 가능으로 매핑했고(커널이
+            //         그래뉼 정렬을 확인함) 쓰는 자리는 그 프레임 안임
+            unsafe { (va as *mut u64).add(i).write_volatile(0) };
+        }
+        super::unmap(cap) == 0
+    }
 }
 
 /// 서비스 하나의 자리를 담는 구조체입니다.
@@ -330,6 +435,8 @@ fn task(ut: u64, aspace: i64, entry: u64, arg: u64, caps: &[(i64, u64, u64)]) ->
 /// 슬롯도 메모리도 더 들지 않습니다.
 #[derive(Clone, Copy)]
 struct Seat {
+    /// 계획 표의 서비스 번호
+    svc: usize,
     /// 이 서비스의 것이 전부 나오는 untyped
     slab: u64,
     /// 빌드가 쓰는 루트 CNode 슬롯 구간(길이가 0이면 아직 만든 적 없음)
@@ -341,11 +448,15 @@ struct Seat {
 }
 
 impl Seat {
-    /// untyped에서 슬랩을 잘라 빈 자리를 만드는 함수입니다.
-    fn new(ut: u64) -> Self {
+    /// untyped에서 계획 표가 정한 크기의 슬랩을 잘라 빈 자리를 만드는 함수입니다.
+    fn new(ut: u64, svc: usize) -> Self {
         let slab = alloc_slot();
-        check("service slab", untyped_split(ut, slab, SLAB_GRANULES) == 0);
+        check(
+            "service slab",
+            untyped_split(ut, slab, u64::from(service(svc).slab_granules)) == 0,
+        );
         Seat {
+            svc,
             slab,
             first: 0,
             len: 0,
@@ -385,23 +496,6 @@ impl Seat {
     }
 }
 
-/// 슬랩 밖에 두는 볼트 쪽 오브젝트들을 담는 구조체입니다.
-#[cfg(feature = "vault")]
-#[derive(Clone, Copy)]
-struct Shared {
-    /// 볼트 엔드포인트. 볼트를 다시 만들어도 터미널이 쥔 송신 케이퍼빌리티가
-    /// 그대로 유효함
-    ep: i64,
-    /// 운영자 응답 프레임(볼트에 쓰기 가능)과 그 읽기 전용 사본(터미널에)
-    resp: i64,
-    resp_view: i64,
-    /// 관리자 요청 프레임의 읽기 전용 사본(볼트에). 원본은 루트에 매핑돼 있음
-    req_view: i64,
-    /// 소거에 쓰는 슬롯 구간의 처음. 슬랩의 그래뉼마다 하나와, 다 나왔는지
-    /// 확인하는 빈 자리 하나
-    scrub: u64,
-}
-
 #[cfg(feature = "vault")]
 mod place {
     use super::super::TEST_VA;
@@ -428,18 +522,19 @@ static LAST_SCRUB: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64
 /// 무엇이 남아 있었더라도 그것은 이 슬랩에서 나온 것이라 첫 회수가 비웁니다.
 #[cfg(feature = "vault")]
 pub(super) fn scrub_on_failure() {
-    use super::retype_at;
-
     let slab = LAST_SLAB.swap(0, Ordering::Relaxed);
     if slab == 0 {
         return;
     }
     let first = LAST_SCRUB.load(Ordering::Relaxed);
+    // 실패 경로 안이므로 fail을 부를 수 있는 것은 쓰지 않음
+    let p = plan();
+    let granules = p.has(Role::Vault).and_then(|i| p.services.as_slice().get(i)).map_or(0, |s| u64::from(s.slab_granules));
     let mut done = cap_revoke(slab as i64) == 0;
-    for i in 0..SLAB_GRANULES {
+    for i in 0..granules {
         done &= retype_at(slab, obj::FRAME, first + i) == 0;
     }
-    done &= retype_at(slab, obj::FRAME, first + SLAB_GRANULES) == err::EXHAUSTED;
+    done &= retype_at(slab, obj::FRAME, first + granules) == err::EXHAUSTED;
     done &= cap_revoke(slab as i64) == 0;
     put_str(if done {
         "root: vault erased before exit\n"
@@ -456,47 +551,25 @@ struct Sys<'a> {
     starts: u64,
     #[cfg(feature = "vault")]
     vault: Seat,
-    #[cfg(feature = "vault")]
-    shared: Shared,
+    /// 슬랩 밖의 오브젝트(부팅당 한 번 만듦)
+    objs: Objects,
     /// 감독자의 줄을 내지 않음(부팅 자가 시험)
     quiet: bool,
 }
 
 impl<'a> Sys<'a> {
-    /// 슬랩과 슬랩 밖의 오브젝트를 만드는 함수입니다.
+    /// 슬랩 밖의 오브젝트와 서비스마다의 슬랩을 계획 표대로 만드는 함수입니다.
     fn new(ut: u64, b: &'a Boot) -> Self {
-        #[cfg(feature = "vault")]
-        let shared = {
-            use super::{copy_here, map};
-
-            let ep = retype(ut, obj::ENDPOINT);
-            let resp = retype(ut, obj::FRAME);
-            let req = retype(ut, obj::FRAME);
-            check("service shared objects", ep > 0 && resp > 0 && req > 0);
-            let resp_view = copy_here(resp, rights::R, 0);
-            let req_view = copy_here(req, rights::R, 0);
-            check("service read only copies", resp_view > 0 && req_view > 0);
-            check("service admin frame", map(req, place::ROOT_REQ, perm::RW) == 0);
-            let scrub = alloc_slot();
-            for i in 1..=SLAB_GRANULES {
-                check("service scrub slots", alloc_slot() == scrub + i);
-            }
-            Shared {
-                ep,
-                resp,
-                resp_view,
-                req_view,
-                scrub,
-            }
-        };
+        let p = plan();
+        let objs = k0_plan::shared(p, ut, &mut Calls::new(b)).unwrap_or_else(|s| super::fail(s));
+        let term = Seat::new(ut, p.has(Role::Terminal).unwrap_or_else(|| super::fail("plan services")));
         Sys {
             b,
-            term: Seat::new(ut),
+            term,
             starts: 0,
             #[cfg(feature = "vault")]
-            vault: Seat::new(ut),
-            #[cfg(feature = "vault")]
-            shared,
+            vault: Seat::new(ut, p.has(Role::Vault).unwrap_or_else(|| super::fail("plan services"))),
+            objs,
             quiet: false,
         }
     }
@@ -513,10 +586,10 @@ impl<'a> Sys<'a> {
 
     /// 터미널의 자리에 태스크를 만들어 시작하는 함수입니다.
     ///
-    /// 처음 두 번은 적대적 태스크이고 그 뒤로는 터미널입니다. 어느 것이든 같은
-    /// 빌더와 같은 케이퍼빌리티 목록으로 만듭니다. Console의 입출력 복사본과,
-    /// 볼트가 있으면 그 엔드포인트의 송신 전용 복사본(운영자 배지)과 응답
-    /// 프레임의 읽기 전용 매핑입니다.
+    /// 처음 두 번은 적대적 태스크이고 그 뒤로는 터미널입니다. 어느 것이든 계획
+    /// 표의 터미널 배선으로 같은 해석기가 만듭니다. 지금의 표로는 Console의
+    /// 입출력 복사본과, 볼트가 있으면 그 엔드포인트의 송신 전용 복사본(운영자
+    /// 배지)과 응답 프레임의 읽기 전용 매핑입니다.
     fn build_terminal(&mut self) {
         let (entry, arg) = match self.starts {
             0 => (hostile_entry as usize as u64, 0),
@@ -524,25 +597,11 @@ impl<'a> Sys<'a> {
             _ => (term_entry as usize as u64, 0),
         };
         self.starts += 1;
-        let (b, slab) = (self.b, self.term.slab);
-        #[cfg(feature = "vault")]
-        let shared = self.shared;
-        let made = self.term.within(|| {
-            let space = make_space(slab, b);
-            let con = (slot::CONSOLE as i64, rights::R | rights::W, 0);
-            #[cfg(feature = "vault")]
-            {
-                // 응답 프레임의 사본으로는 쓰기 가능한 매핑을 만들 수 없어야 함
-                check(
-                    "terminal view is read only",
-                    map_into(shared.resp_view, port::RESP, perm::RW, space) == err::NO_RIGHTS,
-                );
-                check("terminal view", map_into(shared.resp_view, port::RESP, perm::RO, space) == 0);
-                task(slab, space, entry, arg, &[con, (shared.ep, rights::W, k0_vault::proto::OPERATOR_BADGE)])
-            }
-            #[cfg(not(feature = "vault"))]
-            task(slab, space, entry, arg, &[con])
-        });
+        let mut calls = Calls { b: self.b, entry, arg };
+        let (svc, slab, objs) = (self.term.svc, self.term.slab, &self.objs);
+        let made = self
+            .term
+            .within(|| k0_plan::build(plan(), svc, slab, objs, &mut calls).unwrap_or_else(|s| super::fail(s)));
         self.term.begin(made);
     }
 
@@ -553,25 +612,24 @@ impl<'a> Sys<'a> {
     ///           키도 받지 않음)
     #[cfg(feature = "vault")]
     fn build_vault(&mut self, again: u64) {
-        use k0_vault::proto;
-
-        use super::oracle;
-
-        let (b, slab, shared) = (self.b, self.vault.slab, self.shared);
-        let made = self.vault.within(|| {
-            let space = make_space(slab, b);
-            // 관리자 요청 프레임은 볼트에 읽기 전용으로, 운영자 응답 프레임은
-            // 쓰기 가능으로 보임
-            check(
-                "vault view is read only",
-                map_into(shared.req_view, oracle::VAULT_REQ, perm::RW, space) == err::NO_RIGHTS,
-            );
-            check("vault view", map_into(shared.req_view, oracle::VAULT_REQ, perm::RO, space) == 0);
-            let resp = oracle::VAULT_RESP + proto::OPERATOR_FRAME * oracle::FRAME_STEP;
-            check("vault response frame", map_into(shared.resp, resp, perm::RW, space) == 0);
-            task(slab, space, oracle::vault_entry as usize as u64, again, &[(shared.ep, rights::R, 0)])
-        });
+        let entry = super::oracle::vault_entry as usize as u64;
+        let mut calls = Calls { b: self.b, entry, arg: again };
+        let (svc, slab, objs) = (self.vault.svc, self.vault.slab, &self.objs);
+        let made = self
+            .vault
+            .within(|| k0_plan::build(plan(), svc, slab, objs, &mut calls).unwrap_or_else(|s| super::fail(s)));
         self.vault.begin(made);
+    }
+
+    /// 볼트가 받는 엔드포인트의 원본을 주는 함수입니다(없으면 0). 루트는 관리자
+    /// 배지 사본을 여기서 만듭니다.
+    #[cfg(feature = "vault")]
+    fn vault_ep(&self) -> i64 {
+        let grants = service(self.vault.svc).grants.as_slice();
+        match grants.iter().find(|g| u64::from(g.slot) == plan::VAULT_GRANT_VAULT_EP_SLOT).map(|g| g.from) {
+            Some(k0_plan::Source::Shared(e)) => self.objs.cap.get(usize::from(e)).copied().unwrap_or(0),
+            _ => 0,
+        }
     }
 
     /// 서비스 하나의 것을 전부 회수하는 함수입니다.
@@ -585,61 +643,35 @@ impl<'a> Sys<'a> {
         check("retire a built seat", seat.len != 0 && seat.tcb != 0);
         check("retire revoke", cap_revoke(seat.slab as i64) == 0);
         check("retire took the task", tcb_state(seat.tcb) == err::BAD_SLOT);
-        #[cfg(feature = "vault")]
-        if id == Id::Vault {
-            self.scrub();
+        let svc = service(seat.svc);
+        if svc.erase_on_retire {
+            self.scrub(seat.slab, u64::from(svc.slab_granules));
         }
         for s in seat.first..seat.first + seat.len {
             let r = cap_delete(s as i64);
             check("retire slot", r == 0 || r == err::BAD_SLOT);
         }
-        #[cfg(feature = "vault")]
-        match id {
-            Id::Terminal => check("retire terminal view", super::unmap(self.shared.resp_view) == 0),
-            Id::Vault => {
-                check("retire vault view", super::unmap(self.shared.req_view) == 0);
-                check("retire vault response", super::unmap(self.shared.resp) == 0);
-                self.clear_response();
-            }
-        }
+        k0_plan::release(plan(), seat.svc, &self.objs, &mut Calls::new(self.b)).unwrap_or_else(|s| super::fail(s));
         let seat = self.seat(id);
         (seat.tcb, seat.cnode) = (0, 0);
     }
 
-    /// 방금 회수한 볼트 슬랩을 전부 지우는 함수입니다.
+    /// 방금 회수한 슬랩을 전부 지우는 함수입니다.
     ///
     /// 회수는 메모리를 지우지 않고, 지우는 것은 재분류입니다. 슬랩의 그래뉼을
     /// 전부 프레임으로 다시 만들어 지우는데, 프레임을 전부 쥔 채로 만들어야
     /// 그래뉼마다 한 번씩 나옵니다(하나씩 만들고 지우면 첫 그래뉼만 거듭
     /// 나옴). 정확히 슬랩의 그래뉼 수만큼 나오고 끝났는지를 확인합니다.
-    #[cfg(feature = "vault")]
-    fn scrub(&mut self) {
-        use super::retype_at;
-
-        let (slab, first) = (self.vault.slab, self.shared.scrub);
-        for i in 0..SLAB_GRANULES {
+    fn scrub(&self, slab: u64, granules: u64) {
+        let first = self.objs.scrub;
+        for i in 0..granules {
             check("scrub frame", retype_at(slab, obj::FRAME, first + i) == 0);
         }
         check(
             "scrub covered the slab",
-            retype_at(slab, obj::FRAME, first + SLAB_GRANULES) == err::EXHAUSTED,
+            retype_at(slab, obj::FRAME, first + granules) == err::EXHAUSTED,
         );
         check("scrub release", cap_revoke(slab as i64) == 0);
-    }
-
-    /// 운영자 응답 프레임을 지우는 함수입니다. 슬랩 밖에 있어서 소거가 닿지
-    /// 않고, 끝난 볼트가 마지막으로 쓴 공개키가 남아 있을 수 있습니다.
-    #[cfg(feature = "vault")]
-    fn clear_response(&mut self) {
-        use super::{map, unmap};
-
-        check("clear response map", map(self.shared.resp, place::ROOT_RESP, perm::RW) == 0);
-        for i in 0..(self.b.frame_size / 8) as usize {
-            // SAFETY: 방금 이 VA에 응답 프레임 하나를 쓰기 가능으로 매핑했고
-            //         쓰는 자리는 그 프레임 안임
-            unsafe { (place::ROOT_RESP as *mut u64).add(i).write_volatile(0) };
-        }
-        check("clear response unmap", unmap(self.shared.resp) == 0);
     }
 
     /// 자리의 태스크가 끝날 때까지 양보하며 기다리는 함수입니다. 정해진 횟수
@@ -671,7 +703,7 @@ impl<'a> Sys<'a> {
 
         self.quiet = true;
         self.build_vault(0);
-        let admin = copy_here(self.shared.ep, rights::W, proto::ADMIN_BADGE);
+        let admin = copy_here(self.vault_ep(), rights::W, proto::ADMIN_BADGE);
         check("restart test admin cap", admin > 0);
         let ask = |op: u64, len: u64, nonce: u64| {
             let r = call(admin, ipc::timeout(5), [request::word(op, alg::NONE), len, nonce, 0]);
@@ -692,7 +724,7 @@ impl<'a> Sys<'a> {
         let nobody = call(admin, ipc::NONBLOCK, [request::word(request::STATUS, alg::NONE), 0, 9, 0]);
         check("restart test no receiver", nobody.status == err::WOULD_BLOCK);
 
-        let mut sup = Supervisor::new(TEST_LIMITS, true);
+        let mut sup = Supervisor::new(test_limits(), true);
         check("restart test poll", sup.poll(self));
         check(
             "restart test vault is back",
@@ -745,10 +777,10 @@ impl<'a> Sys<'a> {
         use super::{call, copy_here, take_boot_seed};
 
         self.build_vault(0);
-        let admin = copy_here(self.shared.ep, rights::W, proto::ADMIN_BADGE);
+        let admin = copy_here(self.vault_ep(), rights::W, proto::ADMIN_BADGE);
         check("service admin cap", admin > 0);
         // 여기서부터 이 볼트는 비밀을 쥠. 루트가 실패로 끝나면 지우게 해 둠
-        LAST_SCRUB.store(self.shared.scrub, Ordering::Relaxed);
+        LAST_SCRUB.store(self.objs.scrub, Ordering::Relaxed);
         LAST_SLAB.store(self.vault.slab, Ordering::Relaxed);
 
         let (mut seed, info) = take_boot_seed();
@@ -784,7 +816,7 @@ impl<'a> Sys<'a> {
     /// 내려갔다고 서비스의 볼트를 지우면 안 됨). 끝나면 자리가 비어 있습니다.
     fn test_terminal_restart(&mut self) {
         self.quiet = true;
-        let mut sup = Supervisor::new(TEST_LIMITS, false);
+        let mut sup = Supervisor::new(test_limits(), false);
         self.build_terminal();
         check("first hostile task ended", self.ends(Id::Terminal));
         check("terminal restart poll", sup.poll(self));
@@ -849,6 +881,14 @@ impl Host for Sys<'_> {
 /// 콘솔 입력 경로가 없는 기계에서는 터미널을 띄울 까닭이 없으므로 한 줄을
 /// 남기고 돌아갑니다(쓰지 않게 된 부트 시드는 지움).
 pub fn start(b: &Boot) {
+    // 빌드의 산출물이라도 믿지 않고 실제 그래뉼로 다시 확인함
+    let p = plan();
+    if let Err(step) = p.check(b.frame_size) {
+        super::fail(step)
+    }
+    let at = (&raw const PLAN) as u64;
+    check("plan in data", in_data(b, at) && in_data(b, at + size_of::<k0_plan::Plan>() as u64 - 1));
+    check("plan matches features", p.has(Role::Vault).is_some() == cfg!(feature = "vault"));
     if console_read(slot::CONSOLE, NONBLOCK).0 == err::NO_DEVICE {
         #[cfg(feature = "vault")]
         {
@@ -886,9 +926,16 @@ pub fn start(b: &Boot) {
 
     // 감독: 기한이 될 때마다 두 서비스가 끝났는지 묻고 정책대로 함. 루트는
     // 서비스가 쥔 것에서는 기다리지 않으므로 서비스가 루트를 붙잡아 둘 수 없음
-    let mut sup = Supervisor::new(LIMITS, cfg!(feature = "vault"));
+    let limits = Limits {
+        backoff: p.supervise.backoff.as_slice(),
+        period: p.supervise.period_ticks,
+    };
+    let mut sup = Supervisor::new(limits, p.has(Role::Vault).is_some());
     loop {
-        check("supervisor wait", recv(wait, ipc::timeout(1)).status == err::TIMEOUT);
+        check(
+            "supervisor wait",
+            recv(wait, ipc::timeout(p.supervise.poll_wait_ticks)).status == err::TIMEOUT,
+        );
         if !sup.poll(&mut sys) {
             break;
         }
@@ -897,4 +944,12 @@ pub fn start(b: &Boot) {
     loop {
         let _ = recv(wait, 0);
     }
+}
+
+/// `va`가 이미지의 쓰기 가능한 프레임 안인지 보는 함수입니다. 그런 프레임은
+/// 격리된 태스크의 주소 공간에 매핑되지 않습니다(make_aspace가 건너뜀).
+fn in_data(b: &Boot, va: u64) -> bool {
+    (b.image_first..b.image_end).map(super::desc).any(|d| {
+        va >= d.base && va - d.base < b.frame_size && d.rights & rights::W != 0 && d.rights & rights::X == 0
+    })
 }

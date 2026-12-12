@@ -1,0 +1,20 @@
+version = 1
+
+[supervise]
+backoff_polls = [1, 4, 16]
+period_ticks = 2
+poll_wait_ticks = 1
+vault_follows_terminal = true
+
+[[service]]
+name = "terminal"
+role = "terminal"
+slab_granules = 16
+stack_va = 0x52_0000
+stack_size = 0x8000
+erase_on_retire = false
+
+[[service.grant]]
+slot = 1
+from = "console"
+rights = "RW"

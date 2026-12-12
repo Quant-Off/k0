@@ -1,0 +1,9 @@
+[package]
+name = "k0-plan-gen"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 빌드 때 호스트에서만 도는 생성기입니다. 의존하는 크레이트가 없습니다.
+[dependencies]
