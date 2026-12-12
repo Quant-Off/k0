@@ -18,6 +18,7 @@ members = [
     "userspace/k0-vault",
     "userspace/k0-term",
     "userspace/k0-sup",
+    "userspace/k0-plan",
     "loader",
 ]
 # UEFI 로더는 타겟이 달라(aarch64-unknown-uefi) 기본 빌드 대상에서 뺌.

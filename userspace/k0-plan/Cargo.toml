@@ -1,0 +1,10 @@
+[package]
+name = "k0-plan"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+# 시스템 콜을 쓰지 않으므로 호스트에서 그대로 시험합니다.
+[dependencies]
+k0-abi = { path = "../../crates/k0-abi" }
