@@ -216,7 +216,7 @@ untyped에서 파생된 것이 모두 사라지면 메모리가 그 untyped로 �
 - **복사 불가**: 자식은 다른 untyped와 마찬가지로 복사할 수 없습니다(`BAD_CAP`). 그래서 한 구간에는 언제나 워터마크가 하나입니다.
 - **이동**: `CAP_MOVE`로 자식을 다른 CNode에 넣을 수 있고, 자손은 파생 리스트에서 그 아래에 그대로 남습니다. 자식을 다른 태스크의 CNode로 옮기면 그 태스크의 예산이 됩니다. 옮긴 태스크는 그 뒤로 자식을 지칭할 수 없으며, 부모를 회수해서 메모리를 되찾습니다.
 
-`RETYPE`은 바뀌지 않았고 `bootinfo::VERSION`은 5 그대로입니다. 루트 태스크는 감독하는 서비스마다 자식 untyped 하나를 슬랩으로 사용합니다([terminal_KR.md](terminal_KR.md#감독) 참고).
+`RETYPE`은 바뀌지 않았고 `bootinfo::VERSION`은 5 그대로입니다. 루트 태스크는 감독하는 서비스마다 자식 untyped 하나를 슬랩으로 사용합니다([terminal_KR.md](terminal_KR.md#감독) 참고). 슬랩마다의 크기는 검사를 거친 서비스 구성 파일에서 나옵니다([system-config_KR.md](system-config_KR.md) 참고).
 
 ### 자식의 회수와 삭제
 

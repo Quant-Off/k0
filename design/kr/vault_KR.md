@@ -180,7 +180,7 @@ $ cargo build -p k0-kernel --features console,vault-ed25519
 - 항상: `badges_map_to_fixed_roles_and_frames`, `each_role_may_do_exactly_its_operations`, `no_frame_is_touched_for_a_request_that_cannot_have_a_body`, `a_request_that_claims_a_body_it_cannot_have_is_refused`, `the_status_word_packs_state_algorithm_and_what_is_built`, `a_call_without_a_known_badge_is_denied`, `malformed_requests_are_refused_whole`, `a_seed_without_real_entropy_makes_no_key`, `the_seed_is_taken_once_and_zeroize_is_final`, `fetch_clamps_the_length_and_publish_writes_header_and_body`, `a_vault_started_again_takes_no_seed_and_makes_no_key`, `a_fresh_vault_and_one_started_again_differ_only_in_the_state`, 그리고 `without_an_algorithm_the_vault_takes_no_seed_and_serves_nothing`(마지막 것은 알고리즘이 없을 때만).
 - Ed25519가 있을 때: `the_self_test_passes_and_is_reported`, `key_generation_follows_the_states`, `the_operator_gets_the_public_key_and_never_a_signature`, `a_vault_that_fails_holds_no_secret`, `signatures_verify_and_the_key_follows_the_seed`, `a_public_key_request_carries_no_body`, `unknown_algorithms_are_unsupported`, `nothing_is_served_after_zeroize`, `a_small_order_public_key_is_refused_even_with_a_matching_signature`, `a_failed_vault_refuses_everything_but_status`.
 
-다른 크레이트와 합치면 호스트 테스트는 ARM 호스트에서 457개, 그 외 호스트에서 369개입니다(`k0-mm` 제외). 볼트를 언제 걷어 내고 다시 시작할지 정하는 정책은 `userspace/k0-sup`에 있고 자체 호스트 테스트 20개가 있습니다([terminal_KR.md](terminal_KR.md#테스트-방법) 참고).
+다른 크레이트와 합치면 호스트 테스트는 ARM 호스트에서 616개, 그 외 호스트에서 528개입니다(`k0-mm` 제외). 볼트를 언제 걷어 내고 다시 시작할지 정하는 정책은 `userspace/k0-sup`에 있고 자체 호스트 테스트 20개가 있습니다([terminal_KR.md](terminal_KR.md#테스트-방법) 참고).
 
 **루트 태스크 자가 테스트**(`userspace/root-task/src/oracle.rs`의 `test_oracle`, `vault`로 빌드한 이미지에만 있음). 다음을 검사합니다.
 

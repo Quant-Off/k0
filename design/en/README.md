@@ -27,6 +27,7 @@ Read them in the order of the following table the first time. This order follows
 | [ipc.md](ipc.md) | Endpoints and badges, `SEND`, `RECV`, `CALL` and `REPLY_RECV`, the single-use reply right, and what happens to waiting tasks when an endpoint is deleted |
 | [vault.md](vault.md) | The signing oracle: the vault task and its frames, the `CALL` protocol and nonce, the fixed badge policy, the provider boundary, the boot seed and its wipe, what happens to the key when the vault ends, features, tests, and known gaps |
 | [terminal.md](terminal.md) | Serial input and the operator terminal: why the kernel receives, the receive ring and its bounds, `CONSOLE_READ` and the Console rights, waiting and waking, the terminal's wiring and the hostile-task check, how the root task supervises the terminal and the vault and starts them again, the screen and command rules, tests, and known gaps |
+| [system-config.md](system-config.md) | The static configuration of the services: the file that describes the wiring of the terminal and the vault, the strict TOML subset and the keys of schema 1, what the generator checks at build time, the values the task code fixes, the table of data and the fixed interpreter that the root task runs at boot, tests, and known gaps |
 
 Every note ends with a "**Known gaps**" section. The open security advisories are listed in [SECURITY.md](../../SECURITY.md).
 

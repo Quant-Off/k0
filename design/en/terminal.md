@@ -105,6 +105,8 @@ The terminal task has its own address space and two capabilities:
 
 The vault's response frame is mapped read-only for it. The vault decides from the badge and the operation alone which frame it reads or writes. The operator has a response frame and no request frame. A request that claims a body it cannot have is refused without touching memory.
 
+This wiring is not written in `service.rs`. Which capability goes into which slot, where the frames are mapped, how large the slabs are and the limits of the supervisor are described in `userspace/root-task/src/system.toml`. A generator checks that file at build time and turns it into a table of data, and a fixed interpreter in the root task builds the services from the table (see [system-config.md](system-config.md)). The root task checks the table again before step 1.
+
 The two hostile tasks are the check that the wiring means what it says. They are wired exactly like the terminal, and the root task expects both to be refused and to end in a fault. If one of them is not refused, the check fails.
 
 > [!WARNING]
@@ -127,7 +129,7 @@ Each service has a **seat**. A seat is two things:
 - **A slab**: a child untyped of 16 granules that the root task cuts with `UNTYPED_SPLIT` (see [capabilities.md](capabilities.md#untyped-split)). The address space with its page tables, the stack, the CNode and the TCB of the service all come from the slab. That is 14 granules with the 4 KiB granule and 8 with the 16 KiB granule.
 - **A range of root CNode slots**: the first build of a seat fixes the range, and every later build uses the same slots. A build that does not end exactly at the end of the range fails the root task's check.
 
-A rebuild therefore uses the same memory and the same slots, however often it happens. The slabs stay in the root task's CNode. No service gets an untyped capability.
+A rebuild therefore uses the same memory and the same slots, however often it happens. The slabs stay in the root task's CNode. No service gets an untyped capability. The size of a slab is the `slab_granules` of the service in `system.toml`, and the file of the repository gives each service 16 granules.
 
 In an image with a vault, three objects that the services use are outside the slabs: the vault endpoint, the operator response frame and the admin request frame. So a rebuild of one service does not change the address space of the other, and the terminal's send capability to the vault endpoint stays valid when the vault is built again.
 
@@ -150,6 +152,8 @@ Then the policy decides what happens to the seat:
 - **Terminal without input**: the terminal is not started again when the image has no console input path, that is when `CONSOLE_READ` with `NONBLOCK` returns `NO_DEVICE`. This uses no budget. The root task asks only after it has seen the terminal ended and retired it, and once more right before the rebuild. It never asks while the terminal is up, because the question can take a byte from the ring.
 - **Vault without terminal**: in service the terminal is the only task that calls the vault. When the terminal is down for good (its budget is spent, or there is no input path), a vault that is still up is stopped and erased in the same poll, and a vault that was waiting for its restart is not built again. The purpose is that a key does not stay in the vault's memory when no task is left to use it.
 - **The end**: when nothing is left to supervise, the root task prints `root: supervision over` once and then waits without a timeout.
+
+The numbers in this list (3 restarts, waits of 1, 4 and 16 polls, a poll at every second tick) are the values of `[supervise]` in the `system.toml` of the repository (see [system-config.md](system-config.md#keys-of-schema-1)). This note and the lines it quotes use these values.
 
 A terminal that is started again is a new task: it prints the banner and the prompt again, and the line that was being typed is gone. A vault that is started again has no key (see [vault.md](vault.md#when-the-vault-ends)).
 
@@ -217,7 +221,7 @@ The vault side changed with this feature. There are four roles by endpoint badge
 
 ## How it is tested
 
-**Host tests** (`tools/host-test.sh`): `k0-conin` has 19 tests with a fake UART, `k0-term` has 24 with the vault feature and 21 without, `k0-vault` has 22 with Ed25519 and 13 without, and `k0-sup` has 20. The suite has 457 tests on an ARM host and 369 on other hosts.
+**Host tests** (`tools/host-test.sh`): `k0-conin` has 19 tests with a fake UART, `k0-term` has 24 with the vault feature and 21 without, `k0-vault` has 22 with Ed25519 and 13 without, and `k0-sup` has 20. The suite has 616 tests on an ARM host and 528 on other hosts. The tests of the service configuration (`k0-plan-gen` and `k0-plan`) are described in [system-config.md](system-config.md#how-it-is-tested).
 
 The 20 tests of `k0-sup` run the supervisor's policy on a mock host that records every call. They check the following:
 

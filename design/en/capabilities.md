@@ -216,7 +216,7 @@ The child is an original capability. It goes into the derivation list right afte
 - **No copy**: a child cannot be copied (`BAD_CAP`), like every untyped. One range therefore always has one watermark.
 - **Move**: `CAP_MOVE` puts a child into another CNode, and its descendants stay under it in the derivation list. Moving a child into the CNode of another task gives that task its budget. The task that moved it can then no longer name it, and takes the memory back by revoking the parent.
 
-`RETYPE` did not change, and `bootinfo::VERSION` stays 5. The root task uses a child untyped as the slab of each service it supervises (see [terminal.md](terminal.md#supervision)).
+`RETYPE` did not change, and `bootinfo::VERSION` stays 5. The root task uses a child untyped as the slab of each service it supervises (see [terminal.md](terminal.md#supervision)). The size of each slab comes from the checked configuration file of the services (see [system-config.md](system-config.md)).
 
 ### Revoke and delete of a child
 

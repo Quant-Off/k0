@@ -1,0 +1,100 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 480" width="960" height="480" role="img" aria-labelledby="title desc">
+  <title id="title">구성 파일에서 서비스까지</title>
+  <desc id="desc">빌드할 때 생성기 k0-plan-gen이 system.toml을 네 단계로 읽습니다. TOML의 엄격한 부분 집합을 파싱하고, 스키마 1의 키를 검사하고, 격리 규칙을 feature 조합 9가지와 두 그래뉼에서 검사하고, 이번 빌드의 feature에서 루트 태스크 코드가 기대는 것을 검사합니다. 검사에 걸린 파일은 그 파일의 줄 번호와 함께 빌드를 멈춥니다. 통과한 파일은 데이터 표와 이름 붙은 상수가 됩니다. 부팅할 때 루트 태스크는 쓰기 가능한 데이터에 둔 표를 실제 그래뉼 크기로 다시 확인하고, 고정된 해석기가 표를 시스템 콜로 옮겨 터미널과 볼트를 만듭니다.</desc>
+  <style>
+    .bg { fill: #ffffff; stroke: #d0d7de; stroke-width: 1; }
+    .box { fill: #f6f8fa; stroke: #57606a; stroke-width: 1.5; }
+    .kernel { fill: #ddf4ff; stroke: #0969da; stroke-width: 1.5; }
+    .user { fill: #dafbe1; stroke: #1a7f37; stroke-width: 1.5; }
+    .ext { fill: #fff8c5; stroke: #9a6700; stroke-width: 1.5; }
+    .warn { fill: #ffebe9; stroke: #cf222e; stroke-width: 1.5; }
+    .t { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Apple SD Gothic Neo', 'Malgun Gothic', 'Noto Sans KR', 'Noto Sans CJK KR', sans-serif; font-size: 15px; fill: #1f2328; }
+    .h { font-weight: 600; font-size: 16px; }
+    .s { font-size: 13px; fill: #57606a; }
+    .m { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace; font-size: 14px; fill: #1f2328; }
+    .line { stroke: #57606a; stroke-width: 1.5; fill: none; }
+    .off { stroke: #8c959f; stroke-width: 1.5; stroke-dasharray: 5 5; fill: none; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 0 L 10 5 L 0 10 z" fill="#57606a"/>
+    </marker>
+  </defs>
+  <rect class="bg" x="0.5" y="0.5" width="959" height="479" rx="10"/>
+
+  <text class="t s" x="30" y="34">빌드할 때</text>
+
+  <rect class="ext" x="30" y="58" width="170" height="110" rx="8"/>
+  <text class="m" x="115" y="92" text-anchor="middle">system.toml</text>
+  <text class="t s" x="115" y="118" text-anchor="middle">통합하는 사람이</text>
+  <text class="t s" x="115" y="138" text-anchor="middle">작성</text>
+  <line class="line" x1="202" y1="113" x2="238" y2="113" marker-end="url(#arrow)"/>
+
+  <rect class="box" x="240" y="48" width="470" height="146" rx="8"/>
+  <text class="t h" x="475" y="74" text-anchor="middle">k0-plan-gen, 루트 태스크의 빌드 스크립트가 실행</text>
+  <rect class="bg" x="252" y="88" width="106" height="94" rx="6"/>
+  <text class="t h" x="305" y="112" text-anchor="middle">1. 파싱</text>
+  <text class="t s" x="305" y="136" text-anchor="middle">TOML의</text>
+  <text class="t s" x="305" y="156" text-anchor="middle">엄격한 부분 집합</text>
+  <rect class="bg" x="366" y="88" width="106" height="94" rx="6"/>
+  <text class="t h" x="419" y="112" text-anchor="middle">2. 스키마</text>
+  <text class="t s" x="419" y="136" text-anchor="middle">버전과</text>
+  <text class="t s" x="419" y="156" text-anchor="middle">키</text>
+  <rect class="bg" x="480" y="88" width="106" height="94" rx="6"/>
+  <text class="t h" x="533" y="112" text-anchor="middle">3. 규칙</text>
+  <text class="t s" x="533" y="136" text-anchor="middle">조합 9가지,</text>
+  <text class="t s" x="533" y="156" text-anchor="middle">두 그래뉼</text>
+  <rect class="bg" x="594" y="88" width="106" height="94" rx="6"/>
+  <text class="t h" x="647" y="112" text-anchor="middle">4. 필요</text>
+  <text class="t s" x="647" y="136" text-anchor="middle">태스크 코드가</text>
+  <text class="t s" x="647" y="156" text-anchor="middle">기대는 것</text>
+  <line class="line" x1="712" y1="113" x2="748" y2="113" marker-end="url(#arrow)"/>
+
+  <rect class="box" x="750" y="58" width="180" height="110" rx="8"/>
+  <text class="m" x="840" y="92" text-anchor="middle">k0_plan.rs</text>
+  <text class="t s" x="840" y="118" text-anchor="middle">표 PLAN과</text>
+  <text class="t s" x="840" y="138" text-anchor="middle">이름 붙은 상수</text>
+
+  <rect class="warn" x="240" y="204" width="470" height="34" rx="8"/>
+  <text class="t s" x="475" y="226" text-anchor="middle">검사에 걸린 파일은 그 파일의 줄 번호와 함께 빌드를 멈춥니다.</text>
+
+  <path class="line" d="M 840 170 L 840 270 L 125 270 L 125 288" marker-end="url(#arrow)"/>
+  <text class="t s" x="480" y="263" text-anchor="middle">루트 태스크 이미지에 컴파일됨</text>
+  <text class="t s" x="30" y="263">부팅할 때</text>
+
+  <rect class="user" x="30" y="290" width="570" height="164" rx="8"/>
+  <text class="t h" x="315" y="316" text-anchor="middle">루트 태스크(신뢰 대상)</text>
+  <rect class="bg" x="42" y="330" width="166" height="110" rx="6"/>
+  <text class="t h" x="125" y="356" text-anchor="middle">1. 표</text>
+  <text class="t s" x="125" y="380" text-anchor="middle">쓰기 가능한 데이터에 있고</text>
+  <text class="t s" x="125" y="400" text-anchor="middle">격리된 태스크에는</text>
+  <text class="t s" x="125" y="420" text-anchor="middle">매핑되지 않음</text>
+  <line class="line" x1="210" y1="385" x2="230" y2="385" marker-end="url(#arrow)"/>
+  <rect class="bg" x="232" y="330" width="166" height="110" rx="6"/>
+  <text class="t h" x="315" y="356" text-anchor="middle">2. 다시 확인</text>
+  <text class="m" x="315" y="380" text-anchor="middle">Plan::check</text>
+  <text class="t s" x="315" y="400" text-anchor="middle">이번 부팅의</text>
+  <text class="t s" x="315" y="420" text-anchor="middle">그래뉼 크기로</text>
+  <line class="line" x1="400" y1="385" x2="420" y2="385" marker-end="url(#arrow)"/>
+  <rect class="bg" x="422" y="330" width="166" height="110" rx="6"/>
+  <text class="t h" x="505" y="356" text-anchor="middle">3. 해석기</text>
+  <text class="m" x="505" y="380" text-anchor="middle">k0-plan</text>
+  <text class="t s" x="505" y="400" text-anchor="middle">고정된 코드: shared,</text>
+  <text class="t s" x="505" y="420" text-anchor="middle">build, release</text>
+  <line class="line" x1="602" y1="372" x2="638" y2="372" marker-end="url(#arrow)"/>
+
+  <rect class="kernel" x="640" y="310" width="130" height="124" rx="8"/>
+  <text class="t h" x="705" y="340" text-anchor="middle">커널(EL1)</text>
+  <text class="t s" x="705" y="366" text-anchor="middle">오브젝트를 만들고</text>
+  <text class="t s" x="705" y="386" text-anchor="middle">케이퍼빌리티를</text>
+  <text class="t s" x="705" y="406" text-anchor="middle">복사</text>
+  <line class="line" x1="772" y1="339" x2="798" y2="339" marker-end="url(#arrow)"/>
+  <line class="line" x1="772" y1="405" x2="798" y2="405" marker-end="url(#arrow)"/>
+
+  <rect class="user" x="800" y="310" width="130" height="58" rx="8"/>
+  <text class="t h" x="865" y="335" text-anchor="middle">터미널</text>
+  <text class="t s" x="865" y="356" text-anchor="middle">자기 슬랩과 CNode</text>
+  <rect class="user" x="800" y="376" width="130" height="58" rx="8"/>
+  <text class="t h" x="865" y="401" text-anchor="middle">볼트</text>
+  <text class="t s" x="865" y="422" text-anchor="middle">자기 슬랩과 CNode</text>
+</svg>

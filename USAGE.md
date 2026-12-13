@@ -336,6 +336,57 @@ What this does not cover:
 
 The design is described in [design/en/terminal.md](design/en/terminal.md#supervision).
 
+### Changing the wiring of the services
+
+The wiring of the terminal and the vault is described in one file, `userspace/root-task/src/system.toml`. The file says how much memory each service gets, which capabilities it holds, which frames it shares, and how often the root task starts it again. Every build of the kernel checks this file, and an image built with `terminal` builds its services from it.
+
+To change a value, edit the file and build again. For example, to allow 2 restarts per boot instead of 3, with waits of 2 and 6 polls, you can change one line of `[supervise]` as follows:
+
+```toml
+[supervise]
+backoff_polls = [2, 6]
+```
+
+```sh
+$ cargo build -p k0-kernel --features console,terminal,vault-ed25519
+```
+
+In the following table, you can find the values that the file can change today.
+
+| Key | What it changes |
+| --- | --- |
+| `backoff_polls` in `[supervise]` | How often a service is started again per boot (the number of entries, at most 8), and how many polls the root task waits before each restart |
+| `period_ticks` in `[supervise]` | The length of one poll period in ticks, as the lines of the root task report it |
+| `poll_wait_ticks` in `[supervise]` | The timeout in ticks that the root task waits between two polls |
+| `slab_granules` in `[[service]]` | How much memory the service is built from, at most 64 granules |
+
+The lines in "When the terminal or the vault ends" above show the values of the repository (`restart 1 of 3`, `after at least 2 ticks`). With other values the numbers in those lines change with them.
+
+> [!IMPORTANT]
+> The code of the terminal and the vault fixes the other values of the file: the slots, the badges, the addresses, the stacks and the rights. A build with `terminal` refuses a file that changes one of them. A build without `terminal` builds no service from the file and does not make this check. The file cannot describe a new kind of service yet.
+
+> [!WARNING]
+> Keep `period_ticks` equal to `poll_wait_ticks` + 1. A timeout of n ticks ends at tick n + 1, and the build does not check that the two values fit together. With other values the lines of the root task report a wait that is not the real one.
+
+When the file is wrong, the build stops, and the message names the file, the line, the rule and the reason. Cargo prints it in the error output of the build script of `root-task`. The following lines are three examples (the build prints the full path of the file):
+
+```text
+userspace/root-task/src/system.toml:41: V-NEED: the root task needs TERMINAL_GRANT_CONSOLE_SLOT = 1, found 3 (features: vault vault-ed25519 console-input terminal)
+userspace/root-task/src/system.toml:54: V-KIND: service "terminal" grant slot 3: grants of untyped are not allowed
+userspace/root-task/src/system.toml:36: V-KEY: unknown key "priority" in [[service]]
+```
+
+The first file put the console of the terminal into slot 3, where the code of the terminal does not look for it. The second tried to hand an untyped capability to the terminal. The third used a key that does not exist. A file with several mistakes of the same step gets one line for each. A syntax error is reported alone, and wrong keys are reported before the rules are checked.
+
+What this does not cover:
+
+- **More than a service needs**: the build checks that a service gets what its code needs. It does not refuse a file that gives a service more, for example the console for the vault, as long as the isolation rules hold. Read every grant and every map of the file as policy.
+- **Only the two services**: the file describes the terminal and the vault. The self-tests of the root task are still wired by hand.
+- **Not what a service does**: the file says what a service holds. It does not check the code of the service, and it sets no bound on time.
+- **The build is trusted**: the tool that checks the file runs on your build machine, like every build script, and the root task is trusted as before.
+
+Every key, every rule and the design are described in [design/en/system-config.md](design/en/system-config.md).
+
 ## Booting through UEFI
 
 UEFI is the standard way for firmware to start a program on many computers. The firmware loads a program file with the ending `.efi` from a disk, runs it, and describes the machine to it. A loader is a small program that does this one job: it prepares the machine and then starts another program. K0 has its own UEFI loader, `crates/k0-efi` and `loader/`. It carries the kernel inside itself, so the one `.efi` file is all the firmware needs. The kernel does not change and boots the same way as without UEFI. The following picture shows the path of a UEFI boot.
@@ -447,7 +498,7 @@ $ tools/qemu-boot-test.sh                                 # boot in QEMU and che
 $ tools/boot-matrix.sh                                    # boot every supported configuration (builds the 16 KiB, pinned and UEFI loader images too)
 ```
 
-- `tools/host-test.sh` runs the 457 host tests (369 on other hosts): small tests of single parts of the kernel (unit tests) as ordinary programs on your computer. It also does **fuzzing**: it feeds the device tree parser and the UEFI loader's planning code random, broken input to find crashes. The 457 are 16 (`k0-abi`), 71 (`k0-cap`, of which 17 are about splitting untyped memory), 85 (`k0-boot`), 33 (`k0-efi`), 19 (`k0-conin`), 9 (`k0-slice`, the rule that decides whether a tick cuts the running task, run on a model of the scheduler), 36 (`k0-part`, the scheduler's decisions under a time partition table and the arithmetic of tick instants, including a comparison with the recorded results of a Lean model), 20 (`k0-sup`, the rules by which the root task starts the terminal and the vault again, run with a stand-in for the kernel), 35 (`k0-vault`, which is 22 with Ed25519 and 13 without), 45 (`k0-term`, which is 24 with the vault feature and 21 without) and 44 for each of the two page sizes (`k0-mm`). The memory management tests use ARM instructions, so they run only on an ARM computer (an Apple Silicon Mac or Linux arm64), and the count on other hosts leaves out those 88.
+- `tools/host-test.sh` runs the 616 host tests (528 on other hosts): small tests of single parts of the kernel (unit tests) as ordinary programs on your computer. It also does **fuzzing**: it feeds the device tree parser and the UEFI loader's planning code random, broken input to find crashes. The 616 are 16 (`k0-abi`), 71 (`k0-cap`, of which 17 are about splitting untyped memory), 85 (`k0-boot`), 33 (`k0-efi`), 19 (`k0-conin`), 9 (`k0-slice`, the rule that decides whether a tick cuts the running task, run on a model of the scheduler), 36 (`k0-part`, the scheduler's decisions under a time partition table and the arithmetic of tick instants, including a comparison with the recorded results of a Lean model), 20 (`k0-sup`, the rules by which the root task starts the terminal and the vault again, run with a stand-in for the kernel), 12 (`k0-plan`, the code that builds the terminal and the vault from the table of the configuration file, also run with a stand-in for the kernel), 147 (`k0-plan-gen`, the tool that checks the configuration file of the services at build time), 35 (`k0-vault`, which is 22 with Ed25519 and 13 without), 45 (`k0-term`, which is 24 with the vault feature and 21 without) and 44 for each of the two page sizes (`k0-mm`). The memory management tests use ARM instructions, so they run only on an ARM computer (an Apple Silicon Mac or Linux arm64), and the count on other hosts leaves out those 88.
 - `tools/qemu-boot-test.sh` boots the kernel and reads the log line by line in a fixed order. It fails on any error line, checks the exact number of intentional fault lines, and stops QEMU when it is done. The root task's timeout tests wait for real timer ticks, so a boot takes about 4 seconds longer than it did before they existed. The time slice test adds two runs of about 4 seconds in total where the preemption test it replaced took about 1. The time partition test adds about 15 seconds, because it lets a table of 9 ticks run one round, so a boot test now takes about 25 seconds. Just before its verdict it also prints `boot-test: partition window retries: N`, the number of times the window test had to run again because the host stalled QEMU. The script does not judge by that number. The test also counts the tick lines between `root: teardown tests pass` and `root: timeout tests pass` and wants at least 4, which is how it checks that a timeout does not end early. It prints `boot-test: pass` on success and saves the full log in `target/qemu-boot-test.log`. It takes the machine from the `K0_QEMU_*` variables above. It accepts `K0_BOOT_REUSE=skip` for memory layouts that have no untyped region of the right size, where the root task skips its reuse test. It reads the kernel lines from the **serial port**, so it needs an image with a console driver. For an image without one, see "Testing an image without console" below. If the serial log has no kernel line, it prints a hint about a kernel built without a console feature.
 - `tools/boot-matrix.sh` boots the kernel in **each** configuration that K0 calls supported and checks the result. It boots QEMU virt with GICv3 and GICv2 at EL1 and EL2, and also three CPU models, 4 cores, the 16 KiB image, other load addresses, `xlnx-versal-virt`, a pinned image and the images with the signing oracle. It also checks statically that the image does not touch the physical timer. The matrix has 82 rows on a Mac with HVF and 71 in CI. You can name single rows as arguments. CI runs it. When the window test of a boot row needed its retry, the matrix runs that row once more and fails it if the second run needed the retry too (`matrix: <row> FAIL (the window test needed its retry in two runs)`).
 
