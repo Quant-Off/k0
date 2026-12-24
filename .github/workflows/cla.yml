@@ -4,8 +4,12 @@ name: CLA bot
 # 판정 결과는 이 작업의 성공 여부가 아니라 커밋 상태 "CLA signatures"로 남음
 # pull_request_target과 issue_comment는 쓰기 토큰으로 돌기 때문에 풀 리퀘스트의 코드를 절대
 # 체크아웃하거나 실행하지 않음
-# 체크아웃하는 github.sha는 pull_request_target에서는 PR base 브랜치의 최신 커밋,
-# issue_comment에서는 기본 브랜치의 최신 커밋
+# 두 이벤트 모두 워크플로와 체크아웃하는 커밋은 기본 브랜치의 것
+#
+# GitHub는 2026-12-02부터 공개 저장소의 pull_request_target을 기본으로 막음
+# 저장소 설정의 Actions 정책이 이 파일 하나에 아래 두 이벤트를 허용함(다른 워크플로에는 기본 차단이 남음)
+# 정책은 허용 목록이므로 여기에 이벤트를 더하거나 파일 이름을 바꾸면 정책도 함께 고쳐야 함
+# 정책이 없으면 pull_request_target 실행이 작업 없이 startup_failure로 끝나고 "CLA signatures" 상태가 남지 않음
 on:
   pull_request_target:
     types: [opened, reopened, synchronize, labeled, unlabeled]

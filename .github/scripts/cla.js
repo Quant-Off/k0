@@ -1,7 +1,7 @@
 'use strict';
 
 // CLA 서명 확인 봇, actions/github-script에서 실행됨
-// 풀 리퀘스트의 코드는 읽지도 실행하지도 않음, 이 파일과 CLA.md는 기본 브랜치나 PR base의 것
+// 풀 리퀘스트의 코드는 읽지도 실행하지도 않음, 이 파일과 CLA.md는 기본 브랜치의 것
 
 const fs = require('node:fs');
 
