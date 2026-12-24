@@ -221,7 +221,7 @@ QEMU는 시리얼 포트를 사용자의 터미널에 연결합니다. `cargo ru
 
 ## 테스트 방법
 
-**호스트 테스트**(`tools/host-test.sh`): `k0-conin`은 가짜 UART로 19개, `k0-term`은 vault feature가 있으면 24개, 없으면 21개, `k0-vault`는 Ed25519가 있으면 22개, 없으면 13개, `k0-sup`은 20개입니다. 전체는 ARM 호스트에서 616개, 다른 호스트에서 528개입니다. 서비스 구성의 테스트(`k0-plan-gen`과 `k0-plan`)는 [system-config_KR.md](system-config_KR.md#테스트-방법)에 설명되어 있습니다.
+**호스트 테스트**(`tools/host-test.sh`): `k0-conin`은 가짜 UART로 19개, `k0-term`은 vault feature가 있으면 24개, 없으면 21개, `k0-vault`는 Ed25519가 있으면 22개, 없으면 13개, `k0-sup`은 20개입니다. 전체는 ARM 호스트에서 628개, 다른 호스트에서 540개입니다. 서비스 구성의 테스트(`k0-plan-gen`과 `k0-plan`)는 [system-config_KR.md](system-config_KR.md#테스트-방법)에 설명되어 있습니다.
 
 `k0-sup`의 테스트 20개는 모든 호출을 기록하는 모형 호스트 위에서 감독자의 정책을 실행합니다. 다음을 확인합니다.
 

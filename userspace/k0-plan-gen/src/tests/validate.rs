@@ -119,6 +119,7 @@ neg! {
     backoff_long: ex("backoff_polls = [1, 4, 16]", "backoff_polls = [1, 1, 1, 1, 1, 1, 1, 1, 1]") => "V-CAP";
     too_many_shared: extra_endpoints(6) => "V-CAP";
     terminal_only_in_vault_image: TERMINAL_ONLY.to_string() => "V-NEED";
+    unused_endpoint: extra_endpoints(1) => "V-EXTRA";
 }
 
 #[test]

@@ -1,4 +1,4 @@
-//! 루트 태스크 코드가 계획 표에 기대는 것(`V-NEED`)을 검사합니다.
+//! 루트 태스크 코드가 계획 표에 기대는 것(`V-NEED`)과, 그보다 더 준 것(`V-EXTRA`)을 검사합니다.
 //!
 //! # Features
 //! `root-task`의 `service.rs`는 생성된 `plan` 모듈의 상수를 이름으로 읽어 태스크
@@ -13,14 +13,20 @@
 //! 목록의 값과 태스크 코드의 상수가 어긋나면 `service.rs`의 const assert가 저장소의
 //! 구성 파일로 하는 빌드를 멈추므로, 그 어긋남은 CI가 잡습니다.
 //!
-//! 다른 규칙과 달리 지금 빌드하는 기능 조합 하나만 봅니다. 터미널만 있는 구성은
-//! 볼트가 없는 이미지에서는 정상이고, 볼트가 든 이미지에서만 모자라기 때문입니다.
+//! `V-NEED`는 다른 규칙과 달리 지금 빌드하는 기능 조합 하나만 봅니다. 터미널만 있는
+//! 구성은 볼트가 없는 이미지에서는 정상이고, 볼트가 든 이미지에서만 모자라기 때문입니다.
 //! 목록과 `service.rs`가 읽는 이름, 그리고 이름마다 붙은 기능 조건이 어긋나면 호스트
 //! 시험이 실패합니다.
+//!
+//! `V-EXTRA`는 켜진 기능과 무관하게 파일에 적힌 항목 전부를 봅니다. 역할마다 정해진
+//! grant와 map, 그리고 공유 오브젝트 세 개가 스키마 1의 배선 전부이고, 그 밖의 항목이나
+//! 그보다 센 권한은 격리 규칙을 지키더라도 거부합니다. 서비스를 이름이 아니라 역할로
+//! 찾으므로 이름을 읽지 않는 빌드에서도 같은 답을 냅니다. 빠진 항목과, 슬롯과 배지와
+//! 주소의 값은 여기서 보지 않습니다. 값은 `V-NEED`만 대조합니다.
 
-use crate::emit::consts;
+use crate::emit::{consts, rights};
 use crate::schema::{Doc, Kind, Role, Service};
-use crate::{Diag, feature_list, on};
+use crate::{COMBOS, Diag, feature_list, on};
 
 /// 터미널 기능 비트. `service.rs`는 이 기능이 켜졌을 때만 컴파일됨
 pub(crate) const TERMINAL: u8 = 8;
@@ -84,18 +90,21 @@ pub(crate) const NEEDS: [Need; 14] = [
 ];
 
 /// 태스크 코드가 기대는 권한(grant)이나 매핑 방식(map) 하나입니다.
-struct Mode {
-    service: &'static str,
+///
+/// 이 목록이 스키마 1에서 서비스가 받을 수 있는 grant와 map 전부이기도 합니다.
+pub(crate) struct Mode {
+    /// 서비스의 이름이자 역할의 이름
+    pub service: &'static str,
     /// true면 grant의 `from`, false면 map의 `frame`
-    grant: bool,
-    item: &'static str,
-    req: u8,
-    want: &'static str,
+    pub grant: bool,
+    pub item: &'static str,
+    pub req: u8,
+    pub want: &'static str,
     /// 태스크 코드가 그것으로 하는 일
     why: &'static str,
 }
 
-const MODES: [Mode; 6] = [
+pub(crate) const MODES: [Mode; 6] = [
     Mode {
         service: "terminal",
         grant: true,
@@ -146,6 +155,22 @@ const MODES: [Mode; 6] = [
     },
 ];
 
+/// 스키마 1의 배선에 있는 공유 오브젝트 하나입니다. 셋 모두 볼트가 든 이미지에만 있습니다.
+pub(crate) struct Object {
+    pub name: &'static str,
+    pub kind: Kind,
+    /// 루트가 자기 몫으로 만드는 배지 사본의 수
+    pub root_badges: usize,
+    /// 루트가 이 프레임을 매핑해 쓰는지
+    pub root_va: bool,
+}
+
+pub(crate) const OBJECTS: [Object; 3] = [
+    Object { name: "vault-ep", kind: Kind::Endpoint, root_badges: 1, root_va: false },
+    Object { name: "op-resp", kind: Kind::Frame, root_badges: 0, root_va: false },
+    Object { name: "admin-req", kind: Kind::Frame, root_badges: 0, root_va: true },
+];
+
 /// 루트 태스크가 이름으로 찾는 서비스와 그 서비스가 맡아야 하는 역할입니다.
 const NAMED: [(&str, Role, u8); 2] = [("terminal", Role::Terminal, TERMINAL), ("vault", Role::Vault, TV)];
 
@@ -183,15 +208,85 @@ fn show(v: u64, hex: bool) -> String {
     if hex { format!("{v:#x}") } else { v.to_string() }
 }
 
-/// 지금 빌드하는 기능 조합에서 루트 태스크가 기대는 것이 전부 맞는지 검사합니다.
+/// 볼트가 든 이미지에만 있어야 하는 항목이 볼트가 없는 기능 조합에서도 살아 있는지 봅니다.
+fn outside_vault(req: u8) -> bool {
+    COMBOS.iter().any(|&b| on(req, b) && !on(VAULT, b))
+}
+
+/// 매핑 방식을 권한 비트로 바꿉니다. 다른 규칙이 `ro`와 `rw`만 남겼습니다.
+fn access_bits(a: &str) -> u64 {
+    if a == "rw" { 3 } else { 1 }
+}
+
+/// 파일에 적힌 grant와 map과 공유 오브젝트 가운데 스키마 1의 배선 밖에 있는 것을 모읍니다.
+///
+/// `when`은 켜진 기능과 무관하게 전부 봅니다. 터미널 기능이 없는 조합은 서비스를 만들지
+/// 않으므로 따지지 않고, 볼트에 딸린 항목이 볼트가 없는 조합에 남는 것만 거부합니다.
+/// 항목과 그 수와 권한만 보고, 슬롯과 배지와 주소의 값은 보지 않습니다.
+///
+/// 진단마다 붙은 값은 `V-NEED`가 같은 줄에서 같은 잘못을 말할 수 있는지입니다. 권한과
+/// 매핑 방식만 그렇습니다.
+fn extras(doc: &Doc) -> Vec<(Diag, bool)> {
+    let mut out = Vec::new();
+    let mut push = |line: u32, message: String, shared_with_need: bool| {
+        out.push((Diag { line, rule: "V-EXTRA", message }, shared_with_need));
+    };
+    for s in &doc.services {
+        let role = role_name(s.role.v);
+        let grants = s.grants.iter().map(|g| (true, &g.from, &g.rights, rights(&g.rights.v), g.req));
+        let maps = s.maps.iter().map(|m| (false, &m.frame, &m.access, access_bits(&m.access.v), m.req));
+        for (grant, item, mode, have, req) in grants.chain(maps) {
+            let what = if grant { "grant from" } else { "map of" };
+            let ctx = format!("service \"{}\": {what} \"{}\"", s.name.v, item.v);
+            let listed = MODES.iter().find(|m| m.service == role && m.grant == grant && m.item == item.v);
+            let Some(m) = listed else {
+                push(item.line, format!("{ctx} is not in the wiring of schema 1 for role {role}"), false);
+                continue;
+            };
+            let most = if grant { rights(m.want) } else { access_bits(m.want) };
+            if have & !most != 0 {
+                let key = if grant { "rights" } else { "access" };
+                push(mode.line, format!("{ctx} has {key} \"{}\", schema 1 allows \"{}\"", mode.v, m.want), true);
+            }
+            if on(VAULT, m.req) && outside_vault(req) {
+                let msg = format!("{ctx} belongs only in images with the vault, it needs when = \"vault\"");
+                push(item.line, msg, false);
+            }
+        }
+    }
+    for sh in &doc.shared {
+        let ctx = format!("shared \"{}\"", sh.name.v);
+        let Some(o) = OBJECTS.iter().find(|o| o.name == sh.name.v && o.kind == sh.kind.v) else {
+            let kind = if sh.kind.v == Kind::Frame { "frame" } else { "endpoint" };
+            push(sh.name.line, format!("{ctx} of kind {kind} is not in the wiring of schema 1"), false);
+            continue;
+        };
+        if let Some(rb) = sh.root_badges.as_ref().filter(|rb| rb.v.len() > o.root_badges) {
+            let msg = format!("{ctx} has {} root badges, schema 1 allows {}", rb.v.len(), o.root_badges);
+            push(rb.line, msg, false);
+        }
+        if let Some(v) = sh.root_va.as_ref().filter(|_| !o.root_va) {
+            push(v.line, format!("{ctx} has root_va, the root does not map it in schema 1"), false);
+        }
+        if outside_vault(sh.req) {
+            let msg = format!("{ctx} belongs only in images with the vault, it needs when = \"vault\"");
+            push(sh.name.line, msg, false);
+        }
+    }
+    out
+}
+
+/// 지금 빌드하는 기능 조합에서 루트 태스크가 기대는 것이 전부 맞는지, 그리고 파일에
+/// 스키마 1의 배선 밖의 것이 없는지 검사합니다.
 ///
 /// # Arguments
 /// `doc` - 다른 규칙을 모두 통과한 모형
-/// `bits` - 함의를 적용한 지금의 기능 비트
+/// `bits` - 함의를 적용한 지금의 기능 비트, `V-NEED`에만 쓰임
 ///
 /// # Errors
 /// 빠지거나 값이 다른 상수, 권한이나 매핑 방식이 다른 항목, 역할이 어긋난
-/// 서비스마다 `V-NEED` 진단 하나를 줄 순서로 돌려줍니다.
+/// 서비스마다 `V-NEED` 진단 하나를, 배선 밖의 항목마다 `V-EXTRA` 진단 하나를 줄
+/// 순서로 돌려줍니다. 권한이나 매핑 방식 하나를 둘 다 거부하면 `V-NEED`만 남깁니다.
 pub(crate) fn check(doc: &Doc, bits: u8) -> Result<(), Vec<Diag>> {
     let made = consts(doc, bits);
     let features = feature_list(bits);
@@ -252,6 +347,12 @@ pub(crate) fn check(doc: &Doc, bits: u8) -> Result<(), Vec<Diag>> {
             );
         }
     }
+    let more: Vec<Diag> = extras(doc)
+        .into_iter()
+        .filter(|(e, shared_with_need)| !shared_with_need || !out.iter().any(|d| d.line == e.line))
+        .map(|(e, _)| e)
+        .collect();
+    out.extend(more);
     out.sort_by(|a, b| (a.line, &a.message).cmp(&(b.line, &b.message)));
     out.dedup();
     if out.is_empty() { Ok(()) } else { Err(out) }

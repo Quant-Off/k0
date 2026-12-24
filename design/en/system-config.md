@@ -9,7 +9,7 @@ English | [한국어](../kr/system-config_KR.md)
 This note describes how the wiring of the services comes from a configuration file. The services are the terminal and the vault, which the root task starts after its self-tests (see [terminal.md](terminal.md)). An integrator describes the wiring in `userspace/root-task/src/system.toml`. At build time a generator checks the file and turns it into a table of data. At boot a fixed interpreter in the root task turns the table into system calls. The code is in `userspace/k0-plan-gen` (the parser, the checker and the generator), `userspace/k0-plan` (the table types and the interpreter), `userspace/root-task/build.rs` (the build step) and `userspace/root-task/src/service.rs` (where the root task uses the table).
 
 > [!NOTE]
-> The syntax, the keys and the rules of the file are checked in every build of the root task. The table is used only in images built with `terminal`, and the comparison with the task code runs only there. This is schema 1: it describes the two services that exist, and most of its values are fixed by the task code. [The values the task code fixes](#the-values-the-task-code-fixes) lists what a file can change today.
+> Every build of the root task checks the syntax, the keys and the rules of the file, and refuses a file that gives a service more than the wiring of schema 1. The table is used only in images built with `terminal`, and only those builds check that nothing is missing. This is schema 1: it describes the two services that exist, and most of its values are fixed by the task code. [The values the task code fixes](#the-values-the-task-code-fixes) lists what a file can change today.
 
 ## Purpose and scope
 
@@ -25,7 +25,7 @@ Scope: how capabilities are handed to the two services. The file says the follow
 - the limits of the supervisor: how often a service is started again and how long the root task waits
 
 <p align="center">
-  <img src="../../assets/system-config.svg" alt="At build time the generator k0-plan-gen reads system.toml in four steps: it parses a strict subset of TOML, checks the keys of schema 1, checks the isolation rules in 9 feature combinations and for both granules, and checks what the root task code relies on for the features of this build. A file that fails stops the build with the line of the file. A file that passes becomes a table of data and named constants. At boot the root task holds the table in its writable data, checks it again with the real granule size, and a fixed interpreter turns it into system calls that build the terminal and the vault.">
+  <img src="../../assets/system-config.svg" alt="At build time the generator k0-plan-gen reads system.toml in four steps: it parses a strict subset of TOML, checks the keys of schema 1, checks the isolation rules in 9 feature combinations and for both granules, and compares the wiring with what the root task code relies on, so that nothing is missing and nothing is extra. A file that fails stops the build with the line of the file. A file that passes becomes a table of data and named constants. At boot the root task holds the table in its writable data, checks it again with the real granule size, and a fixed interpreter turns it into system calls that build the terminal and the vault.">
 </p>
 
 The following is outside the scope of the file:
@@ -212,7 +212,7 @@ The following table lists the keys of `[[service.map]]`. A map puts one shared f
 | `access` | `"ro"` or `"rw"`, required | Read-only or writable. A read-only map uses a copy of the frame capability that has only the read right |
 | `when` | feature name or array of feature names | The map exists only in images with all of these features |
 
-A file has at most 8 shared objects, 8 grants per service and 4 maps per service.
+The table has room for at most 8 shared objects, 8 grants per service and 4 maps per service. Schema 1 takes fewer: only the items listed under [The values the task code fixes](#the-values-the-task-code-fixes).
 
 ### Feature conditions
 
@@ -227,7 +227,7 @@ The generator works in four steps, and a file must pass all of them:
 1. **Parse**: the syntax above. The first error ends the run (rules `P-*`).
 2. **Schema**: the version, then every key: unknown keys, missing keys and values of the wrong type (`V-VERSION`, `V-KEY`). An error here ends the run before the next step.
 3. **Rules**: the rules of the following table, in all 9 feature combinations and for both granule sizes. All violations are collected and reported in the order of their lines.
-4. **Needs**: what the root task code relies on, for the features of this build only (`V-NEED`, see the next section). A build without `terminal` checks nothing in this step.
+4. **Wiring**: the comparison with the list of what the root task code relies on (see the next section). Something that is missing or different is refused for the features of this build only (`V-NEED`), and a build without `terminal` does not check this. Something that goes beyond the list is refused in every build (`V-EXTRA`).
 
 Every message has the form `<file>:<line>: <rule>: <text>`. The following table lists the rules.
 
@@ -259,6 +259,7 @@ Every message has the form `<file>:<line>: <rule>: <text>`. The following table 
 | `V-SUP` | A supervision value outside its range |
 | `V-CAP` | More items than the table can hold |
 | `V-NEED` | Something the root task code relies on that is missing or different |
+| `V-EXTRA` | A grant, a map or a shared object that is not in the wiring of schema 1, a stronger right than the one listed there, more `root_badges` than listed, a `root_va` on a frame that the root task does not map, and an item of the vault that would also exist in an image without `vault` |
 
 Together these rules mean the following for every file that the generator takes:
 
@@ -268,12 +269,16 @@ Together these rules mean the following for every file that the generator takes:
 - **One writer per frame**: at most one party can write a shared frame, and the root task counts as one.
 - **Badges tell senders apart**: every sender of an endpoint has its own badge that is not 0, and an endpoint has at most one receiver.
 - **Bounds**: every slot, address and slab is inside its limit, for both granule sizes.
+- **Nothing beyond the wiring**: a service holds no grant and no map outside the list of the next section, and no right beyond the one listed there. There is no other shared object.
 
 ## The values the task code fixes
 
-The code of the two services is compiled into the root task image and uses fixed slots and addresses. The terminal, for example, reads the console from slot 1 of its CNode. A file that puts the console into slot 3 would describe a terminal that cannot read. The last step of the generator therefore compares the file with a list of what the task code relies on (`userspace/k0-plan-gen/src/needs.rs`).
+The code of the two services is compiled into the root task image and uses fixed slots and addresses. The terminal, for example, reads the console from slot 1 of its CNode. A file that puts the console into slot 3 would describe a terminal that cannot read. The last step of the generator therefore compares the file with a list of what the task code relies on (`userspace/k0-plan-gen/src/needs.rs`). It compares in two directions:
 
-The following table lists what the list fixes. Every row applies only to images with `terminal`, because `service.rs` is compiled only there, and a build without `terminal` makes no `V-NEED` check. The rows of the vault and every row that names `vault-ep`, `op-resp` or `admin-req` apply only to images that have `vault` too.
+- **Nothing missing** (`V-NEED`): every item of the list is in the file, with the listed values. Only builds with `terminal` check this, because `service.rs` is compiled only there, and they check it for their own features.
+- **Nothing extra** (`V-EXTRA`): every grant, every map and every shared object of the file is in the list, and has no more rights than the list gives it. Every build checks this, for every item of the file, whatever its `when` says. The check finds a service by its role, not by its name. It compares the items, their number and their rights. Only `V-NEED` compares slots, badges and addresses.
+
+The following table shows the list. The rows of the vault and every row that names `vault-ep`, `op-resp` or `admin-req` belong only to images that have `vault` too.
 
 | Item | Fixed values |
 | --- | --- |
@@ -285,30 +290,40 @@ The following table lists what the list fixes. Every row applies only to images 
 | Its grant from `vault-ep` | `slot = 1`, `rights = "R"` |
 | Its map of `admin-req` | `va = 0x54_0000`, `access = "ro"` |
 | Its map of `op-resp` | `va = 0x59_0000`, `access = "rw"` |
-| Shared endpoint `vault-ep` | The first entry of `root_badges` is `0xAD_0000_0000_0000` |
+| Shared endpoint `vault-ep` | `root_badges` has one entry, `0xAD_0000_0000_0000` |
 | Shared frame `admin-req` | `root_va = 0x201E_0000` |
-| Shared frame `op-resp` | `wipe_va = 0x201E_4000` |
+| Shared frame `op-resp` | `wipe_va = 0x201E_4000`, no `root_va` |
 
-A file can therefore change the following in schema 1:
+In an image with `terminal`, a file can therefore change only the following:
 
 - the three numbers of `[supervise]`: `backoff_polls`, `period_ticks` and `poll_wait_ticks`
 - `slab_granules` of each service
-- further items within the rules: further shared objects with their grants and maps, and further grants and maps of the existing objects in either service. The interpreter builds them, but the code of the two services does not use them
+- the order of the shared objects, and of the grants and the maps of a service. The interpreter works in the order of the file
 
-> [!WARNING]
-> The list says what must be there. It does not refuse what a file holds in addition. A file that also grants the console to the vault, or that also maps `admin-req` read-only into the terminal, passes every step. One such image was built and booted by hand, and it passed the scripted session. No committed test covers such a file. The generator keeps the isolation rules above. It does not keep a service down to what its code needs, so every grant and every map of the file has to be reviewed as policy.
+In a build without `terminal`, a file can also leave items out, give weaker rights, or use other numbers and service names, as far as the rules of step 3 allow. No service is built there, so nothing uses them.
+
+> [!IMPORTANT]
+> The list decides what a service may hold, and it is written by hand. A host test checks that the list is exactly the wiring of the file of the repository. No test checks that the code of the two services needs every right of the list. So a change of the list has to be reviewed as policy.
 
 A change to a value of the table above needs a change of the task code, and of the list in `needs.rs` with it.
 
-This step looks only at the features of the build that is running. A file with a terminal and no vault is complete for an image without `vault` and is refused for an image with `terminal` and `vault`. The message names the line of the key that differs, or the line of the item that should hold a missing value. The following is the message for a file that puts the console into slot 3 (the build prints the full path of the file):
+The check for something missing looks only at the features of the build that is running. A file with a terminal and no vault is complete for an image without `vault` and is refused for an image with `terminal` and `vault`. The message names the line of the key that differs, or the line of the item that should hold a missing value. The following is the message for a file that puts the console into slot 3 (the build prints the full path of the file):
 
 ```text
 userspace/root-task/src/system.toml:41: V-NEED: the root task needs TERMINAL_GRANT_CONSOLE_SLOT = 1, found 3 (features: vault vault-ed25519 console-input terminal)
 ```
 
+The message for something extra names the line of the key: `from` for a grant, `frame` for a map, `name` for a shared object, and the key itself for `rights`, `access`, `root_badges` and `root_va`. The following is the message for a file that also grants the console to the vault:
+
+```text
+userspace/root-task/src/system.toml:85: V-EXTRA: service "vault": grant from "console" is not in the wiring of schema 1 for role vault
+```
+
+If both checks refuse the same `rights` or `access`, only the `V-NEED` message appears.
+
 The 14 named constants of the list (slots, badges, addresses and stacks) are tied to the task code in two ways. `service.rs` compares the generated constants with the constants of the task code in constant assertions, so a value of the list that no longer matches the code stops the build of the repository's own file. One assertion, the receive slot of the vault, compares with the number 1, because `oracle.rs` writes that slot as a number too. A host test reads the sources of the root task and fails when the names of the constants that `service.rs` reads, or whether they are read under `vault`, differ from the list.
 
-The entries of the list for rights, access and roles have no such tie. They are kept in step with the task code by hand, and only a boot test of a terminal image can show a mistake there.
+The entries of the list for rights, access and roles have no such tie to the task code. They are kept in step with it by hand. The boot tests of the terminal images can show a right that is missing. No test shows a right that the code does not need.
 
 ## The table
 
@@ -325,7 +340,7 @@ The table holds only data: numbers, booleans and arrays of a fixed capacity, wit
 
 `service::start` runs after the self-tests in an image built with `terminal`. Before it builds anything, it checks the table:
 
-1. **Content**: the root task checks the table again with `Plan::check`, using the granule size of this boot. The check covers the version, the lengths of the lists, the roles and the fixed values, the stack, the size of each slab, every grant (the kind of its source, the rights, the badge and the slot, which must fit the CNode of this granule size) and every map and shared object. The generator made these checks at build time. The root task repeats what the interpreter relies on, because it does not trust the product of the build.
+1. **Content**: the root task checks the table again with `Plan::check`, using the granule size of this boot. The check covers the version, the lengths of the lists, the roles and the fixed values, the stack, the size of each slab, every grant (the kind of its source, the rights, the badge and the slot, which must fit the CNode of this granule size) and every map and shared object. The generator made these checks at build time. The root task repeats what the interpreter relies on, because it does not trust the product of the build. It does not repeat the comparison with the list.
 2. **Placement**: the table must lie in frames of the image that are writable and not executable. These are the frames that a confined task does not map.
 3. **Features**: the table must hold a vault exactly when the image is built with `vault`.
 
@@ -343,16 +358,17 @@ The following stays hand-written: the entry points of the two services (`term_en
 
 ## How it is tested
 
-**Host tests** (`tools/host-test.sh`): `k0-plan-gen` has 147 tests and `k0-plan` has 12.
+**Host tests** (`tools/host-test.sh`): `k0-plan-gen` has 159 tests and `k0-plan` has 12.
 
 The tests of `k0-plan-gen` check the following:
 
 - **The parser**: the accepted forms, and 47 forms outside the subset, each of which must be refused with the right rule at the right line.
-- **The rules**: for each of the 26 rules there is at least one file that must be refused with that rule among its messages, and a test fails when a rule has no such file. The file of the repository must pass in all 9 feature combinations.
+- **The rules**: for each of the 27 rules there is at least one file that must be refused with that rule among its messages, and a test fails when a rule has no such file. The file of the repository must pass in all 9 feature combinations.
 - **The messages**: all violations of one file are reported, in the order of their lines, and a message that holds only in some combinations names the first of them.
 - **The output**: the generated text for the image with the vault and for the image without it equals two recorded files, in every combination the same input gives the same bytes, and the implied features are applied.
-- **Hostile input**: 20000 mutations of the file with a fixed seed (flipped bits, removed bytes, removed and doubled lines, inserted characters) and every prefix of the file. The generator must not panic, must give the same result twice, and must never give a table with a vault for a build without `vault`.
+- **Hostile input**: 20000 mutations of the file with a fixed seed (flipped bits, removed bytes, removed and doubled lines, inserted characters) and every prefix of the file. The generator must not panic, must give the same result twice, and must never give a table with a vault for a build without `vault`. A table that it gives for a build with `terminal` must equal the table of the file of the repository in everything but the four values that a file can change and the order of the items.
 - **The needs**: the list equals what `service.rs` reads, with the same feature conditions. The file of the repository equals the recorded file. A file with only a terminal is refused for an image with `terminal` and `vault` and taken for an image without `vault`. A changed value is reported at the line of its key.
+- **Nothing extra**: the list equals the wiring of the file of the repository, item by item. Files with a further grant, map, shared object or root badge, with a stronger right, or with an item of the vault left in images without `vault` are refused. Among them are two files that were accepted before this rule: one also grants the console to the vault, and one also maps `admin-req` read-only into the terminal. A further item is refused in all 9 feature combinations, also when its `when` names a feature that the build does not have. Every message must name the right line. A file with the same items in another order is accepted.
 
 The tests of `k0-plan` check the following:
 
@@ -365,10 +381,11 @@ The tests of `k0-plan` check the following:
 ## Known gaps
 
 > [!NOTE]
-> Schema 1 makes one promise. A file that the generator takes for the features of a build compiles, and the table holds everything that the task code relies on, with the values the code expects. The file also keeps the isolation rules above in all 9 feature combinations and for both granule sizes. Everything in the following list is outside that promise.
+> Schema 1 makes one promise. A file that the generator takes keeps the isolation rules above in all 9 feature combinations and for both granule sizes, and it gives no service more than the list of schema 1. If the build has `terminal`, the table also holds everything that the task code relies on, with the values the code expects, and the root task compiles. Everything in the following list is outside that promise.
 
-- **Not least privilege**: the generator does not refuse a further grant or map that the isolation rules allow, so the table can hold more than the task code relies on (see the warning under [The values the task code fixes](#the-values-the-task-code-fixes)). No rule and no test at boot notices such a file.
-- **Two roles, and values fixed by the task code**: the file cannot add a service of a new kind, and it cannot change the slots, badges, addresses and rights that the task code uses. Both need a change of the task code.
+- **The list is written by hand**: the generator holds the file to the list, but nothing checks that the task code needs every right of the list (see [The values the task code fixes](#the-values-the-task-code-fixes)).
+- **The check at boot does not know the list**: `Plan::check` checks the structure of the table. A table with a further grant that the isolation rules allow would pass it. Only the generator refuses such a file.
+- **Two roles, and wiring fixed by the task code**: the file cannot add a service of a new kind, it cannot add a grant, a map or a shared object, and it cannot change the slots, badges, addresses and rights that the task code uses. Each of these needs a change of the task code and of the list.
 - **The generator is trusted**: it runs on the build machine, like the build scripts, and the root task is trusted as before. The checks at boot repeat only what the interpreter relies on.
 - **Not what a task does**: the file says what a service holds. It says nothing about what the code of the service does with it.
 - **Not availability or timing**: the file does not bound how long a service runs or waits, and it does not put a service into a time partition domain. All services still run in the root domain.

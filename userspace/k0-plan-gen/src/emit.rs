@@ -51,7 +51,8 @@ pub(crate) fn consts(doc: &Doc, bits: u8) -> Vec<Const> {
             let f = upper(&g.from.v);
             add(format!("{n}_GRANT_{f}_SLOT"), g.slot.v, false, g.slot.line);
             let badge = g.badge.as_ref().map_or(0, |b| b.v);
-            add(format!("{n}_GRANT_{f}_BADGE"), badge, true, g.line);
+            let line = g.badge.as_ref().map_or(g.line, |b| b.line);
+            add(format!("{n}_GRANT_{f}_BADGE"), badge, true, line);
         }
         for m in s.maps.iter().filter(|m| on(m.req, bits)) {
             add(format!("{n}_MAP_{}_VA", upper(&m.frame.v)), m.va.v, true, m.va.line);

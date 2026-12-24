@@ -22,6 +22,30 @@ impl Rng {
     }
 }
 
+/// 구성이 바꿀 수 있는 값 네 가지와 항목의 순서를 뺀 표입니다.
+///
+/// 공유 오브젝트의 색인은 그 오브젝트의 줄로 풀고, 줄마다 그것이 딸린 서비스의 역할을
+/// 붙인 다음 정렬합니다.
+pub(super) fn wiring(text: &str) -> Vec<String> {
+    let free = ["backoff:", "period_ticks:", "poll_wait_ticks:", "slab_granules:", "_SLAB_GRANULES:"];
+    let shared: Vec<&str> = text.lines().filter(|l| l.contains("k0_plan::Shared { ")).map(str::trim).collect();
+    let mut owner = "";
+    let mut out = Vec::new();
+    for l in text.lines().filter(|l| !free.iter().any(|f| l.contains(f))) {
+        if l.contains("role: k0_plan::Role::") {
+            owner = l.trim();
+        }
+        let mut l = l.to_string();
+        for (i, s) in shared.iter().enumerate() {
+            l = l.replace(&format!("Source::Shared({i})"), &format!("from {s}"));
+            l = l.replace(&format!("Map {{ frame: {i},"), &format!("Map {{ {s}"));
+        }
+        out.push(format!("{owner} {l}"));
+    }
+    out.sort_unstable();
+    out
+}
+
 // 깨진 UTF-8은 대체 문자로 바꿔 넘김, 생성기는 &str만 받음
 fn check(bytes: &[u8], bits: u8) -> bool {
     let src = String::from_utf8_lossy(bytes);
@@ -33,6 +57,11 @@ fn check(bytes: &[u8], bits: u8) -> bool {
             assert!(text.len() <= MAX_INPUT);
             // vault 기능이 꺼진 빌드에서 받아들인 표에는 볼트 서비스가 없음
             assert!(bits & 1 != 0 || !text.contains("k0_plan::Role::Vault"), "{src:?}");
+            // 터미널이 든 빌드에서 받아들인 표는 바꿀 수 있는 값과 순서 말고는 저장소의 표와 같음
+            if bits & 8 != 0 {
+                let shipped = generate(EXAMPLE, feats(bits)).unwrap();
+                assert_eq!(wiring(&text), wiring(&shipped), "{src:?}");
+            }
             true
         }
         Err(d) => {

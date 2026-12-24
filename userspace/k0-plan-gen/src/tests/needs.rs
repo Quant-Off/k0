@@ -1,6 +1,8 @@
+use super::sweep::wiring;
 use super::{EXAMPLE, TERMINAL_ONLY, feats};
-use crate::needs::{NEEDS, VAULT};
-use crate::{COMBOS, Diag, generate};
+use crate::needs::{MODES, NEEDS, OBJECTS, VAULT};
+use crate::schema::{Kind, Role};
+use crate::{COMBOS, Diag, generate, parse, schema};
 
 /// 볼트와 터미널이 켜진 기능 비트
 const VAULT_TERMINAL: u8 = 1 | 4 | 8;
@@ -18,6 +20,30 @@ fn rejected(src: &str, bits: u8) -> Vec<Diag> {
         assert_eq!(x.rule, "V-NEED", "{x}");
     }
     d
+}
+
+/// 켜진 기능과 무관하게 `V-EXTRA`로 막혀야 하고, 다른 규칙은 걸리지 않아야 함
+///
+/// `want`는 진단마다 가리켜야 할 줄의 내용, 그 내용이 몇 번째로 나온 것인지, 메시지의 일부
+fn extra(src: &str, want: &[(&str, usize, &str)]) {
+    for bits in COMBOS {
+        extra_in(src, bits, want);
+    }
+}
+
+fn extra_in(src: &str, bits: u8, want: &[(&str, usize, &str)]) {
+    let d = generate(src, feats(bits)).expect_err("must be rejected");
+    assert_eq!(d.len(), want.len(), "features {bits:#x}: {d:#?}");
+    for (x, (text, nth, part)) in d.iter().zip(want) {
+        assert_eq!(x.rule, "V-EXTRA", "features {bits:#x}: {x}");
+        assert_eq!(x.line, line_of(src, text, *nth), "features {bits:#x}: {x}");
+        assert!(x.message.contains(part), "{part:?} not in {x}");
+    }
+}
+
+fn once(from: &str, to: &str) -> String {
+    assert_eq!(EXAMPLE.matches(from).count(), 1, "not unique: {from}");
+    EXAMPLE.replacen(from, to, 1)
 }
 
 fn missing(d: &[Diag]) -> Vec<String> {
@@ -229,7 +255,11 @@ fn renamed_terminal_points_at_the_terminal_role() {
 #[test]
 fn renamed_endpoint_points_at_the_shared_table() {
     let src = EXAMPLE.replace("\"vault-ep\"", "\"vault-port\"");
-    let d = rejected(&src, VAULT_TERMINAL);
+    let all = generate(&src, feats(VAULT_TERMINAL)).expect_err("must be rejected");
+    let (d, more): (Vec<Diag>, Vec<Diag>) = all.into_iter().partition(|x| x.rule == "V-NEED");
+    // 새 이름은 배선에 없으므로 그 이름의 선언과 그것을 쓰는 grant 둘도 알림
+    assert_eq!(more.len(), 3, "{more:#?}");
+    assert!(more.iter().all(|x| x.rule == "V-EXTRA" && x.message.contains("vault-port")), "{more:#?}");
     let badge = d.iter().find(|x| x.message.contains("VAULT_EP_ROOT_BADGE_0")).expect("badge need");
     assert_eq!(badge.line, line_of(&src, "[[shared]]", 0));
 }
@@ -281,4 +311,205 @@ fn swapped_names_are_reported_by_role() {
     // 볼트가 없는 이미지에서는 "vault"라는 이름을 읽지 않으므로 역할 진단이 없음
     let d = rejected(&src, TERMINAL);
     assert!(d.iter().all(|x| !x.message.contains("found role")), "{d:#?}");
+}
+
+#[test]
+fn lists_are_exactly_the_shipped_wiring() {
+    let doc = schema::check(&parse(SHIPPED).expect("parses")).ok().expect("schema");
+    let mut found: Vec<(&str, bool, &str, &str, bool)> = Vec::new();
+    for s in &doc.services {
+        let role = if s.role.v == Role::Vault { "vault" } else { "terminal" };
+        found.extend(s.grants.iter().map(|g| (role, true, g.from.v.as_str(), g.rights.v.as_str(), g.req & VAULT != 0)));
+        found.extend(s.maps.iter().map(|m| (role, false, m.frame.v.as_str(), m.access.v.as_str(), m.req & VAULT != 0)));
+    }
+    found.sort_unstable();
+    let mut listed: Vec<_> = MODES.iter().map(|m| (m.service, m.grant, m.item, m.want, m.req & VAULT != 0)).collect();
+    listed.sort_unstable();
+    assert_eq!(found, listed);
+
+    let mut found: Vec<(&str, bool, usize, bool)> = doc
+        .shared
+        .iter()
+        .map(|s| {
+            assert_eq!(s.req, VAULT, "{}", s.name.v);
+            let badges = s.root_badges.as_ref().map_or(0, |b| b.v.len());
+            (s.name.v.as_str(), s.kind.v == Kind::Frame, badges, s.root_va.is_some())
+        })
+        .collect();
+    found.sort_unstable();
+    let mut listed: Vec<_> =
+        OBJECTS.iter().map(|o| (o.name, o.kind == Kind::Frame, o.root_badges, o.root_va)).collect();
+    listed.sort_unstable();
+    assert_eq!(found, listed);
+}
+
+#[test]
+fn a_grant_or_map_beyond_the_role_is_rejected_in_every_build() {
+    // 격리 규칙은 모두 지키는 구성으로, 전에는 빌드되고 부팅까지 되던 것들임
+    let console = format!("{EXAMPLE}\n[[service.grant]]\nslot = 2\nfrom = \"console\"\nrights = \"W\"\n");
+    extra(&console, &[("from = \"console\"", 1, "service \"vault\": grant from \"console\" is not in the wiring of schema 1 for role vault")]);
+
+    let own = "[[service.map]]\nframe = \"op-resp\"\nva = 0x5C_0000\naccess = \"ro\"\nwhen = \"vault\"\n";
+    let more = "\n[[service.map]]\nframe = \"admin-req\"\nva = 0x58_0000\naccess = \"ro\"\nwhen = \"vault\"\n";
+    let peek = once(own, &format!("{own}{more}"));
+    extra(&peek, &[("frame = \"admin-req\"", 0, "service \"terminal\": map of \"admin-req\" is not in the wiring of schema 1 for role terminal")]);
+}
+
+#[test]
+fn a_condition_does_not_hide_an_extra_item() {
+    let src = format!(
+        "{EXAMPLE}\n[[service.grant]]\nslot = 2\nfrom = \"console\"\nrights = \"W\"\nwhen = \"vault-ed25519\"\n"
+    );
+    extra(&src, &[("from = \"console\"", 1, "grant from \"console\"")]);
+}
+
+#[test]
+fn shared_objects_beyond_the_wiring_are_rejected() {
+    let at = "[[service]]\nname = \"terminal\"";
+    // 아무도 쓰지 않는 엔드포인트와, 루트만 배지를 가진 엔드포인트
+    let idle = once(at, &format!("[[shared]]\nname = \"idle\"\nkind = \"endpoint\"\n\n{at}"));
+    extra(&idle, &[("name = \"idle\"", 0, "shared \"idle\" of kind endpoint is not in the wiring of schema 1")]);
+    let rooted = once(at, &format!("[[shared]]\nname = \"idle\"\nkind = \"endpoint\"\nroot_badges = [7]\n\n{at}"));
+    extra(&rooted, &[("name = \"idle\"", 0, "shared \"idle\" of kind endpoint")]);
+
+    // 두 서비스 사이에 통로를 하나 더 만드는 구성
+    let side = once(at, &format!("[[shared]]\nname = \"side\"\nkind = \"frame\"\nwhen = \"vault\"\n\n{at}"));
+    let side = side.replacen(
+        "[[service]]\nname = \"vault\"",
+        "[[service.map]]\nframe = \"side\"\nva = 0x58_0000\naccess = \"rw\"\nwhen = \"vault\"\n\n[[service]]\nname = \"vault\"",
+        1,
+    );
+    let side = format!("{side}\n[[service.map]]\nframe = \"side\"\nva = 0x58_0000\naccess = \"ro\"\n");
+    extra(
+        &side,
+        &[
+            ("name = \"side\"", 0, "shared \"side\" of kind frame"),
+            ("frame = \"side\"", 0, "\"terminal\": map of \"side\""),
+            ("frame = \"side\"", 1, "\"vault\": map of \"side\""),
+        ],
+    );
+
+    let badge = once("root_badges = [0xAD_0000_0000_0000]", "root_badges = [0xAD_0000_0000_0000, 7]");
+    let line = "root_badges = [0xAD_0000_0000_0000, 7]";
+    extra(&badge, &[(line, 0, "shared \"vault-ep\" has 2 root badges, schema 1 allows 1")]);
+
+    // 값도 틀리고 수도 많으면 같은 줄에 둘 다 알림
+    let both = once("root_badges = [0xAD_0000_0000_0000]", "root_badges = [7, 0xAD_0000_0000_0000]");
+    let d = generate(&both, feats(VAULT_TERMINAL)).expect_err("must be rejected");
+    let rules: Vec<(u32, &str)> = d.iter().map(|x| (x.line, x.rule)).collect();
+    let at = line_of(&both, "root_badges = [7, 0xAD_0000_0000_0000]", 0);
+    assert_eq!(rules, [(at, "V-EXTRA"), (at, "V-NEED")], "{d:#?}");
+}
+
+#[test]
+fn a_listed_name_of_another_kind_is_not_the_listed_object() {
+    let src = format!("{TERMINAL_ONLY}\n[[shared]]\nname = \"op-resp\"\nkind = \"endpoint\"\n");
+    let d = generate(&src, feats(TERMINAL)).expect_err("must be rejected");
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert!(d[0].message.starts_with("shared \"op-resp\" of kind endpoint is not in the wiring"), "{}", d[0]);
+}
+
+#[test]
+fn stronger_access_is_rejected_without_the_terminal_too() {
+    // 응답 프레임의 쓰는 쪽을 터미널로 바꾼 구성, 터미널이 없는 빌드에서는 V-NEED가 보지 않음
+    let src = once("access = \"ro\"\nwhen = \"vault\"", "access = \"rw\"\nwhen = \"vault\"")
+        .replacen("frame = \"op-resp\"\nva = 0x59_0000\naccess = \"rw\"", "frame = \"op-resp\"\nva = 0x59_0000\naccess = \"ro\"", 1)
+        .replacen("wipe_after = \"vault\"", "wipe_after = \"terminal\"", 1);
+    for bits in [0, 1] {
+        extra_in(&src, bits, &[("access = \"rw\"", 0, "has access \"rw\", schema 1 allows \"ro\"")]);
+    }
+
+    // 루트가 응답 프레임에 쓰는 구성
+    let src = once("wipe_after = \"vault\"\nwipe_va = 0x201E_4000", "root_va = 0x201E_4000")
+        .replacen("frame = \"op-resp\"\nva = 0x59_0000\naccess = \"rw\"", "frame = \"op-resp\"\nva = 0x59_0000\naccess = \"ro\"", 1);
+    extra_in(&src, 0, &[("root_va = 0x201E_4000", 0, "shared \"op-resp\" has root_va")]);
+
+    // 터미널이 볼트의 엔드포인트에서 받는 구성
+    let src = once("rights = \"W\"\nbadge = 0x0E_0000_0000_0000", "rights = \"R\"")
+        .replacen("slot = 1\nfrom = \"vault-ep\"\nrights = \"R\"", "slot = 1\nfrom = \"vault-ep\"\nrights = \"W\"\nbadge = 5", 1);
+    extra_in(
+        &src,
+        0,
+        &[
+            ("rights = \"R\"", 0, "has rights \"R\", schema 1 allows \"W\""),
+            ("rights = \"W\"", 0, "has rights \"W\", schema 1 allows \"R\""),
+        ],
+    );
+}
+
+#[test]
+fn vault_items_stay_out_of_images_without_the_vault() {
+    // 받는 쪽이 없는 엔드포인트의 송신 권한을 볼트 없는 이미지의 터미널에 남기는 구성
+    // 조건을 지운 것과 볼트가 아닌 다른 기능을 적은 것을 모두 봄
+    let shared = "kind = \"endpoint\"\nwhen = \"vault\"\n";
+    let grant = "badge = 0x0E_0000_0000_0000\nwhen = \"vault\"\n";
+    for when in ["", "when = \"terminal\"\n", "when = \"console-input\"\n"] {
+        let src = once(shared, &format!("kind = \"endpoint\"\n{when}"))
+            .replacen(grant, &format!("badge = 0x0E_0000_0000_0000\n{when}"), 1)
+            .replacen("from = \"vault-ep\"\nrights = \"R\"\n", &format!("from = \"vault-ep\"\nrights = \"R\"\n{when}"), 1);
+        extra(
+            &src,
+            &[
+                ("name = \"vault-ep\"", 0, "shared \"vault-ep\" belongs only in images with the vault"),
+                ("from = \"vault-ep\"", 0, "grant from \"vault-ep\" belongs only in images with the vault"),
+            ],
+        );
+    }
+}
+
+#[test]
+fn a_right_with_a_need_is_not_reported_twice() {
+    let src = once("access = \"ro\"\nwhen = \"vault\"", "access = \"rw\"\nwhen = \"vault\"")
+        .replacen("frame = \"op-resp\"\nva = 0x59_0000\naccess = \"rw\"", "frame = \"op-resp\"\nva = 0x59_0000\naccess = \"ro\"", 1)
+        .replacen("wipe_after = \"vault\"", "wipe_after = \"terminal\"", 1);
+    assert_eq!(rejected(&src, VAULT_TERMINAL).len(), 2);
+}
+
+#[test]
+fn the_four_free_values_can_still_change() {
+    let src = once("backoff_polls = [1, 4, 16]", "backoff_polls = [2, 8]")
+        .replacen("period_ticks = 2", "period_ticks = 5", 1)
+        .replacen("poll_wait_ticks = 1", "poll_wait_ticks = 3", 1)
+        .replace("slab_granules = 16", "slab_granules = 20");
+    for bits in COMBOS {
+        let out = generate(&src, feats(bits)).expect("accepted");
+        assert!(out.contains("period_ticks: 5,") && out.contains("poll_wait_ticks: 3,") && out.contains("slab_granules: 20,"));
+        assert!(out.contains("backoff: k0_plan::List::new([2, 8], 0),"));
+    }
+}
+
+#[test]
+fn a_wrong_badge_is_reported_at_its_key() {
+    let src = once("badge = 0x0E_0000_0000_0000", "badge = 5");
+    let d = rejected(&src, VAULT_TERMINAL);
+    assert_eq!(d.len(), 1, "{d:#?}");
+    assert_eq!(d[0].line, line_of(&src, "badge = 5", 0));
+}
+
+#[test]
+fn the_order_of_items_can_change() {
+    // 공유 오브젝트, 터미널의 grant, 볼트의 map 순서를 뒤집은 구성
+    let split = |s: &str, at: &str| -> Vec<String> { s.split(at).skip(1).map(|x| format!("{at}{x}")).collect() };
+    let turned = |s: &str, at: &str| {
+        let mut parts = split(s, at);
+        let head = s[..s.len() - parts.iter().map(String::len).sum::<usize>()].to_string();
+        parts.reverse();
+        head + &parts.concat()
+    };
+    let services = split(EXAMPLE, "[[service]]");
+    let top = &EXAMPLE[..EXAMPLE.len() - services.iter().map(String::len).sum::<usize>()];
+    let (own, map) = services[0].split_at(services[0].find("[[service.map]]").expect("map"));
+    let src = format!(
+        "{}\n{}\n{map}\n{}\n",
+        turned(top, "[[shared]]"),
+        turned(own, "[[service.grant]]"),
+        turned(&services[1], "[[service.map]]"),
+    );
+    assert!(src.find("\"admin-req\"") < src.find("\"vault-ep\""), "{src}");
+    for bits in COMBOS {
+        let out = generate(&src, feats(bits)).expect("accepted");
+        let shipped = generate(EXAMPLE, feats(bits)).expect("accepted");
+        assert_eq!(wiring(&out), wiring(&shipped), "features {bits:#x}");
+        assert_eq!(out == shipped, bits & VAULT == 0, "features {bits:#x}");
+    }
 }

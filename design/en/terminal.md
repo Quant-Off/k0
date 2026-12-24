@@ -221,7 +221,7 @@ The vault side changed with this feature. There are four roles by endpoint badge
 
 ## How it is tested
 
-**Host tests** (`tools/host-test.sh`): `k0-conin` has 19 tests with a fake UART, `k0-term` has 24 with the vault feature and 21 without, `k0-vault` has 22 with Ed25519 and 13 without, and `k0-sup` has 20. The suite has 616 tests on an ARM host and 528 on other hosts. The tests of the service configuration (`k0-plan-gen` and `k0-plan`) are described in [system-config.md](system-config.md#how-it-is-tested).
+**Host tests** (`tools/host-test.sh`): `k0-conin` has 19 tests with a fake UART, `k0-term` has 24 with the vault feature and 21 without, `k0-vault` has 22 with Ed25519 and 13 without, and `k0-sup` has 20. The suite has 628 tests on an ARM host and 540 on other hosts. The tests of the service configuration (`k0-plan-gen` and `k0-plan`) are described in [system-config.md](system-config.md#how-it-is-tested).
 
 The 20 tests of `k0-sup` run the supervisor's policy on a mock host that records every call. They check the following:
 
